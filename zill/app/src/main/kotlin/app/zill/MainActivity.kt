@@ -1,0 +1,531 @@
+package app.zill
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ComponentName
+import android.content.Context
+import java.io.File
+import java.io.FileOutputStream
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.view.Gravity
+import android.view.View
+import android.view.WindowInsets
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
+
+class MainActivity : Activity() {
+    private lateinit var orb: Orb
+    private lateinit var status: TextView
+    private lateinit var modeBtn: TextView
+    private lateinit var voicePage: LinearLayout
+    private lateinit var chatPage: LinearLayout
+    private lateinit var tabVoice: TextView
+    private lateinit var tabChat: TextView
+    private lateinit var msgs: LinearLayout
+    private lateinit var scroll: ScrollView
+    private lateinit var input: EditText
+    private val h = Handler(Looper.getMainLooper())
+    private val prefs by lazy { getSharedPreferences("zill", MODE_PRIVATE) }
+    private val cmds by lazy { Commands(this) { userName() } }
+    private val engine: Engine by lazy {
+        Engines.create(this, { Engines.cfgOf(prefs) }, { userName() }, { prefs.getString("engine", "auto") ?: "auto" })
+    }
+    private val purple = 0xFF9575CD.toInt()
+    private val dim = 0xFF8A8FA3.toInt()
+
+    private val tick = object : Runnable {
+        override fun run() {
+            orb.state = Bus.state; orb.level = Bus.level
+            status.text = if (Bus.dl >= 0) "بنزّل النموذج الأوفلاين: ${Bus.dl}%" else Bus.status
+            h.postDelayed(this, 80)
+        }
+    }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun sleepMode() = prefs.getString("standby", "wake") == "sleep"
+    private fun userName(): String =
+        (prefs.getString("name", "") ?: "").replace(Regex("^\\s*(?:يا\\s+)+"), "").trim()
+
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        orb = Orb(this).apply { setOnClickListener { send("WAKE") } }
+        status = TextView(this).apply {
+            textSize = 20f
+            gravity = Gravity.CENTER
+            setTextColor(0xFFE0E0E0.toInt())
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            text = "..."
+        }
+        modeBtn = TextView(this).apply {
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(dim)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setOnClickListener { toggleMode() }
+        }
+        voicePage = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), 0, dp(20), dp(16))
+            addView(orb, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(status, LinearLayout.LayoutParams(-1, -2))
+            addView(modeBtn, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        }
+
+        // ----- واجهة الكتابة -----
+        msgs = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(12))
+        }
+        scroll = ScrollView(this).apply { addView(msgs) }
+        input = EditText(this).apply {
+            hint = "اكتب رسالتك أو أمرك..."
+            setHintTextColor(dim)
+            setTextColor(Color.WHITE)
+            setSingleLine()
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            background = GradientDrawable().apply { cornerRadius = dp(24).toFloat(); setColor(0xFF1A2033.toInt()) }
+            setOnEditorActionListener { _, act, _ ->
+                if (act == EditorInfo.IME_ACTION_SEND) { sendChat(); true } else false
+            }
+        }
+        val sendBtn = TextView(this).apply {
+            text = "إرسال"
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(18), dp(12), dp(18), dp(12))
+            background = GradientDrawable().apply { cornerRadius = dp(24).toFloat(); setColor(0xFF6A4FB6.toInt()) }
+            setOnClickListener { sendChat() }
+        }
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(12))
+            addView(input, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(sendBtn, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
+        }
+        chatPage = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(inputRow, LinearLayout.LayoutParams(-1, -2))
+        }
+
+        // ----- شريط التبويبات -----
+        fun tab(t: String) = TextView(this).apply {
+            text = t
+            textSize = 17f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(14), 0, dp(14))
+        }
+        tabVoice = tab("🎙  صوتي").apply { setOnClickListener { showTab(true) } }
+        tabChat = tab("⌨  كتابة").apply { setOnClickListener { showTab(false) } }
+        val gear = tab("⚙").apply { setTextColor(Color.WHITE); setOnClickListener { menu() } }
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(tabVoice, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(tabChat, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(gear, LinearLayout.LayoutParams(dp(56), -2))
+        }
+
+        val content = FrameLayout(this).apply {
+            addView(voicePage, FrameLayout.LayoutParams(-1, -1))
+            addView(chatPage, FrameLayout.LayoutParams(-1, -1))
+        }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setBackgroundColor(0xFF0B0F1A.toInt())
+            addView(bar, LinearLayout.LayoutParams(-1, -2))
+            addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
+            setOnApplyWindowInsetsListener { v, ins ->
+                if (Build.VERSION.SDK_INT >= 30) {
+                    val i = ins.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
+                    v.setPadding(i.left, i.top, i.right, i.bottom)
+                } else {
+                    v.setPadding(0, ins.systemWindowInsetTop, 0, ins.systemWindowInsetBottom)
+                }
+                ins
+            }
+        }
+        setContentView(root)
+        loadChat()
+        showTab(true)
+        refreshMode()
+
+        val need = ArrayList<String>()
+        for (p in listOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE))
+            if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) need.add(p)
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            need.add(Manifest.permission.POST_NOTIFICATIONS)
+        if (need.isNotEmpty()) requestPermissions(need.toTypedArray(), 1)
+    }
+
+    override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
+        super.onRequestPermissionsResult(code, perms, res)
+        startSvc()
+    }
+
+    override fun onResume() { super.onResume(); startSvc(); h.post(tick) }
+    override fun onPause() { h.removeCallbacks(tick); super.onPause() }
+
+    private fun startSvc() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+            startForegroundService(Intent(this, VoiceService::class.java))
+        else Bus.status = "محتاج صلاحية الميكروفون عشان أسمعك"
+    }
+
+    private fun send(action: String) {
+        startService(Intent(this, VoiceService::class.java).setAction(action))
+    }
+
+    // ===== التبويبات =====
+    private fun showTab(voice: Boolean) {
+        voicePage.visibility = if (voice) View.VISIBLE else View.GONE
+        chatPage.visibility = if (voice) View.GONE else View.VISIBLE
+        tabVoice.setTextColor(if (voice) purple else dim)
+        tabChat.setTextColor(if (voice) dim else purple)
+        if (!voice) {
+            scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        } else {
+            val tk = input.windowToken
+            if (tk != null) (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+                .hideSoftInputFromWindow(tk, 0)
+        }
+    }
+
+    // ===== وضع الميكروفون =====
+    private fun refreshMode() {
+        modeBtn.text = if (sleepMode()) "وضع الميكروفون: نوم (بيقفل بعد دقيقة) — اضغط للتغيير"
+                       else "وضع الميكروفون: نداء «${prefs.getString("wake", "ظل")}» دايم — اضغط للتغيير"
+    }
+
+    private fun toggleMode() {
+        val toSleep = !sleepMode()
+        prefs.edit().putString("standby", if (toSleep) "sleep" else "wake").apply()
+        refreshMode()
+        send("MODE")
+        Toast.makeText(this,
+            if (toSleep) "الميكروفون هيقفل بعد دقيقة من آخر كلام. صحّيه بالكورة أو زر «اسمعني» في الإشعار"
+            else "هيفضل سامع كلمة النداء", Toast.LENGTH_LONG).show()
+    }
+
+    // ===== المحادثة الكتابية =====
+    private fun addBubble(t: String, mine: Boolean, save: Boolean = true): TextView {
+        val tv = TextView(this).apply {
+            text = t
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            maxWidth = (resources.displayMetrics.widthPixels * 0.78).toInt()
+            background = GradientDrawable().apply {
+                cornerRadius = dp(18).toFloat()
+                setColor(if (mine) 0xFF6A4FB6.toInt() else 0xFF1F2437.toInt())
+            }
+            setTextIsSelectable(true)
+        }
+        msgs.addView(tv, LinearLayout.LayoutParams(-2, -2).apply {
+            gravity = if (mine) Gravity.START else Gravity.END
+            topMargin = dp(8)
+        })
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        if (save) persist(t, mine)
+        return tv
+    }
+
+    private fun persist(t: String, mine: Boolean) {
+        val arr = try { JSONArray(prefs.getString("chat", "[]")) } catch (e: Exception) { JSONArray() }
+        arr.put(JSONObject().put("m", mine).put("t", t))
+        val out = JSONArray()
+        for (i in maxOf(0, arr.length() - 60) until arr.length()) out.put(arr.get(i))
+        prefs.edit().putString("chat", out.toString()).apply()
+    }
+
+    private fun loadChat() {
+        val arr = try { JSONArray(prefs.getString("chat", "[]")) } catch (e: Exception) { JSONArray() }
+        if (arr.length() == 0) {
+            addBubble("أهلا! اكتبلي أي أمر زي: اظبط المنبه الساعة 7، افتح واتساب، اتصل بماما. أو اسألني أي سؤال.", false, false)
+            return
+        }
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            addBubble(o.getString("t"), o.getBoolean("m"), false)
+        }
+    }
+
+    private fun clearChat() {
+        prefs.edit().remove("chat").apply()
+        msgs.removeAllViews()
+        loadChat()
+    }
+
+    private fun sendChat() {
+        val t = input.text.toString().trim()
+        if (t.isEmpty()) return
+        input.setText("")
+        addBubble(t, true)
+        cmds.chatOff = engine.enabled()
+        val res = try { cmds.runOrNull(listOf(t)) } catch (e: Exception) { Res("حصلت مشكلة: ${e.javaClass.simpleName}") }
+        if (res != null) {
+            addBubble(res.say, false)
+            try { res.after?.invoke() } catch (e: Exception) {
+                addBubble("ما قدرتش أنفذ الأمر (${e.javaClass.simpleName})", false)
+            }
+            return
+        }
+        if (!engine.enabled()) { addBubble(cmds.run(listOf(t)).say, false); return }
+        val typing = addBubble("...", false, false)
+        Thread {
+            val ans = try { engine.ask(t) } catch (e: Exception) { "مش قادر أوصل للذكاء: ${e.message ?: e.javaClass.simpleName}" }
+            runOnUiThread {
+                typing.text = ans
+                persist(ans, false)
+                scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+            }
+        }.start()
+    }
+
+    private fun go(i: Intent) {
+        try { startActivity(i) } catch (e: Exception) {
+            Toast.makeText(this, "الشاشة دي مش متاحة على التليفون", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun menu() {
+        val items = arrayOf(
+            "وضع الميكروفون (${if (sleepMode()) "نوم" else "نداء"})",
+            "اختيار الصوت",
+            "تغيير اسم النداء (${prefs.getString("wake", "ظل")})",
+            "السماح بقراءة الإشعارات",
+            "الظهور فوق التطبيقات",
+            "استثناء البطارية",
+            "إعدادات التطبيق",
+            "الذكاء (محادثة طبيعية أونلاين)",
+            "الذكاء الأوفلاين (على التليفون)",
+            "تشخيص",
+            "سرعة الصوت",
+            "مسح المحادثة الكتابية"
+        )
+        AlertDialog.Builder(this).setTitle("الإعدادات").setItems(items) { _, i ->
+            when (i) {
+                0 -> toggleMode()
+                1 -> pickVoice()
+                2 -> askWake()
+                3 -> go(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                4 -> go(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                5 -> go(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                6 -> go(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                7 -> brainDialog()
+                8 -> offlineDialog()
+                9 -> diag()
+                10 -> rateDialog()
+                11 -> clearChat()
+            }
+        }.show()
+    }
+
+    // ===== الذكاء الأوفلاين =====
+    private fun offlineDialog() {
+        val mode = prefs.getString("engine", "auto") ?: "auto"
+        val modeTxt = when (mode) { "online" -> "أونلاين أولا"; "local" -> "أوفلاين أولا"; else -> "تلقائي" }
+        val items = arrayOf(
+            "الحالة: ${LocalLlm.status(this)}${if (Bus.dl >= 0) " — بينزل ${Bus.dl}%" else ""}",
+            "تنزيل نموذج Qwen2.5 صغير (حوالي 550 ميجا، يفضل واي فاي)",
+            "تنزيل من رابط مخصص (.task)",
+            "اختيار ملف .task من التليفون",
+            "ترتيب المحركات: $modeTxt",
+            "حذف النموذج"
+        )
+        AlertDialog.Builder(this).setTitle("الذكاء الأوفلاين").setItems(items) { _, i ->
+            when (i) {
+                1 -> startModelDownload(DEF_MODEL_URL)
+                2 -> customUrlDialog()
+                3 -> pickModelFile()
+                4 -> {
+                    val order = arrayOf("auto", "local", "online")
+                    prefs.edit().putString("engine", order[(order.indexOf(mode) + 1) % 3]).apply()
+                    offlineDialog()
+                }
+                5 -> { LocalLlm.delete(this); Toast.makeText(this, "اتحذف", Toast.LENGTH_SHORT).show() }
+            }
+        }.setNegativeButton("رجوع", null).show()
+    }
+
+    private fun startModelDownload(url: String) {
+        if (Bus.dl >= 0) { Toast.makeText(this, "فيه تنزيل شغال دلوقتي", Toast.LENGTH_SHORT).show(); return }
+        startSvc()
+        startService(Intent(this, VoiceService::class.java).setAction("DL").putExtra("url", url))
+        Toast.makeText(this, "بدأ التنزيل. تابع النسبة في الشاشة الصوتية", Toast.LENGTH_LONG).show()
+        showTab(true)
+    }
+
+    private fun customUrlDialog() {
+        val e = EditText(this).apply { hint = "https://.../model.task"; setSingleLine() }
+        AlertDialog.Builder(this).setTitle("رابط النموذج").setView(e)
+            .setPositiveButton("نزّل") { _, _ ->
+                val u = e.text.toString().trim()
+                if (u.startsWith("http")) startModelDownload(u)
+            }.setNegativeButton("إلغاء", null).show()
+    }
+
+    private fun pickModelFile() {
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+        try { startActivityForResult(i, 77) } catch (e: Exception) {
+            Toast.makeText(this, "مفيش مدير ملفات", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+        super.onActivityResult(req, res, data)
+        val uri = data?.data
+        if (req != 77 || res != RESULT_OK || uri == null) return
+        if (Bus.dl >= 0) return
+        Bus.dl = 0
+        Thread {
+            try {
+                val total = contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+                val dest = File(filesDir, "local_model.part")
+                var done = 0L
+                var last = -1
+                contentResolver.openInputStream(uri)!!.use { ins ->
+                    FileOutputStream(dest).use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val r = ins.read(buf)
+                            if (r < 0) break
+                            out.write(buf, 0, r)
+                            done += r
+                            if (total > 0) { val p = (done * 100 / total).toInt(); if (p != last) { last = p; Bus.dl = p } }
+                        }
+                    }
+                }
+                LocalLlm.reset()
+                val f = LocalLlm.file(this)
+                f.delete()
+                dest.renameTo(f)
+                Bus.dl = -1
+                runOnUiThread { Toast.makeText(this, "النموذج اتركّب", Toast.LENGTH_LONG).show() }
+            } catch (e: Exception) {
+                Bus.dl = -1
+                runOnUiThread { Toast.makeText(this, "فشل: ${e.message}", Toast.LENGTH_LONG).show() }
+            }
+        }.start()
+    }
+
+    private fun pickVoice() {
+        var t: TextToSpeech? = null
+        t = TextToSpeech(this) { s ->
+            val vs = if (s == TextToSpeech.SUCCESS)
+                (t?.voices ?: emptySet()).filter { it.locale.language == "ar" }.sortedBy { it.name }
+            else emptyList()
+            t?.shutdown()
+            if (vs.isEmpty()) {
+                Toast.makeText(this, "مفيش أصوات عربي. نزّل صوت من إعدادات تحويل النص لكلام", Toast.LENGTH_LONG).show()
+                go(Intent("com.android.settings.TTS_SETTINGS"))
+            } else {
+                val names = vs.map { it.name + if (it.isNetworkConnectionRequired) " (نت)" else " (أوفلاين)" }.toTypedArray()
+                AlertDialog.Builder(this).setTitle("اختار الصوت").setItems(names) { _, i ->
+                    prefs.edit().putString("voice", vs[i].name).apply()
+                    send("PREVIEW")
+                }.show()
+            }
+        }
+    }
+
+    private fun brainDialog() {
+        fun field(label: String, v: String) = EditText(this).apply { hint = label; setText(v); setSingleLine() }
+        val u = field("رابط الـ API", prefs.getString("api_url", DEF_URL) ?: DEF_URL)
+        val k = field("المفتاح (API key)", prefs.getString("api_key", "") ?: "")
+        val m = field("اسم النموذج", prefs.getString("api_model", DEF_MODEL) ?: DEF_MODEL)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 20, 40, 0)
+            addView(u); addView(k); addView(m)
+        }
+        AlertDialog.Builder(this).setTitle("الذكاء (محادثة طبيعية)").setView(box)
+            .setPositiveButton("حفظ") { _, _ ->
+                prefs.edit().putString("api_url", u.text.toString().trim())
+                    .putString("api_key", k.text.toString().trim())
+                    .putString("api_model", m.text.toString().trim()).apply()
+                Toast.makeText(this, "اتحفظ", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("صفحة المفتاح") { _, _ ->
+                go(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")))
+            }
+            .setNegativeButton("إلغاء", null).show()
+    }
+
+    private fun ver(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+    } catch (e: Exception) { "?" }
+
+    private fun rateDialog() {
+        val names = arrayOf("بطيء", "عادي", "أسرع شوية", "سريع")
+        val vals = floatArrayOf(0.8f, 1.0f, 1.2f, 1.4f)
+        AlertDialog.Builder(this).setTitle("سرعة الصوت").setItems(names) { _, i ->
+            prefs.edit().putFloat("rate", vals[i]).apply()
+            send("PREVIEW")
+        }.show()
+    }
+
+    private fun diag() {
+        val pm = packageManager
+        val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+        val labels = apps.map { it.loadLabel(pm).toString() }
+        val wa = labels.filter { it.lowercase().contains("whats") || it.contains("واتس") || it.contains("وتس") }
+        val waPkg = listOf("com.whatsapp", "com.whatsapp.w4b").filter { pm.getLaunchIntentForPackage(it) != null }
+        val nl = Settings.Secure.getString(contentResolver, "enabled_notification_listeners")?.contains(packageName) == true
+        val ov = Settings.canDrawOverlays(this)
+        val bat = (getSystemService(POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(packageName)
+        val mic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val rec = SpeechRecognizer.isRecognitionAvailable(this)
+        val g = try {
+            pm.getServiceInfo(ComponentName("com.google.android.googlequicksearchbox",
+                "com.google.android.voicesearch.serviceapi.GoogleRecognitionService"), 0); true
+        } catch (e: Exception) { false }
+        val msg = "النسخة: ${ver()}\n" +
+            "النموذج الأوفلاين: ${LocalLlm.status(this)}\n" +
+            "تطبيقات شايفها: ${apps.size}\n" +
+            "واتساب (بالاسم): ${wa.joinToString().ifEmpty { "مفيش" }}\n" +
+            "واتساب (بالحزمة): ${waPkg.joinToString().ifEmpty { "مفيش" }}\n" +
+            "الميكروفون: $mic\n" +
+            "خدمة التعرف: $rec / جوجل: $g\n" +
+            "قراءة الإشعارات: $nl\n" +
+            "الظهور فوق التطبيقات: $ov\n" +
+            "استثناء البطارية: $bat\n" +
+            "آخر خطأ ميكروفون: ${Bus.lastErr}"
+        AlertDialog.Builder(this).setTitle("تشخيص").setMessage(msg).setPositiveButton("تمام", null).show()
+    }
+
+    private fun askWake() {
+        val e = EditText(this).apply { setText(prefs.getString("wake", "ظل")) }
+        AlertDialog.Builder(this).setTitle("اسم النداء (كلمة واحدة)").setView(e)
+            .setPositiveButton("حفظ") { _, _ ->
+                val w = e.text.toString().trim().split(" ")[0]
+                if (w.isNotEmpty()) { prefs.edit().putString("wake", w).apply(); refreshMode() }
+            }
+            .setNegativeButton("إلغاء", null).show()
+    }
+}

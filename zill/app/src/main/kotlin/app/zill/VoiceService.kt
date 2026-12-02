@@ -1,0 +1,554 @@
+package app.zill
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.ComponentName
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
+
+object Bus {
+    @Volatile var state = 0
+    @Volatile var level = 0f
+    @Volatile var status = "..."
+    @Volatile var service: VoiceService? = null
+    @Volatile var lastErr = 0
+    @Volatile var dl = -1          // نسبة تنزيل النموذج الأوفلاين (-1 = مفيش تنزيل)
+    @Volatile var dlErr = ""
+}
+
+class Msg(val sender: String, val text: String, val app: String)
+
+class VoiceService : Service(), TextToSpeech.OnInitListener {
+    private val h = Handler(Looper.getMainLooper())
+    private val prefs by lazy { getSharedPreferences("zill", MODE_PRIVATE) }
+    private lateinit var tts: TextToSpeech
+    private lateinit var cmds: Commands
+    private var wl: PowerManager.WakeLock? = null
+    private var rec: SpeechRecognizer? = null
+    private var recGen = 0
+    private var ready = false
+    private var speaking = false
+    private var listening = false
+    private var paused = false
+    private var session = false
+    private var asking = false
+    private var lastActive = 0L
+    private var langIdx = 0
+    private var busyRetries = 0
+    private var curVoice: String? = null
+    private var lastHeard = ""
+    private var errCount = 0
+    private var thinking = false
+    private var sleeping = false
+    private val idleR = Runnable { onIdleTick() }
+    private val brain: Engine = Engines.create(this, { Engines.cfgOf(prefs) }, { userName() }, { prefs.getString("engine", "auto") ?: "auto" })
+    private var after: (() -> Unit)? = null
+    private val langs = listOf("ar-EG", "ar")
+    private val sessionMs = 60_000L
+    private val queue = ArrayDeque<Msg>()
+    private val missed = ArrayList<Msg>()
+    private val seen = HashSet<String>()
+    private var cur: Msg? = null
+    private var askMode = 0      // 0 لا شيء، 1 رسالة جديدة، 2 رسايل فايتة
+    private var askTries = 0
+    private var askDeadline = 0L
+    private val remindR = Runnable { remindNow() }
+    private val yesWords = setOf("اه", "ايوه", "ايوا", "اي", "نعم", "طبعا", "ماشي", "اوكي", "تمام", "هات", "اقراها", "اقرا")
+
+    override fun onBind(i: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        Bus.service = this
+        cmds = Commands(this) { userName() }
+        wl = (getSystemService(POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "zill:svc").apply { acquire() }
+        tts = TextToSpeech(this, this)
+    }
+
+    override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+        startFg()
+        when (i?.action) {
+            "WAKE" -> wake()
+            "MODE" -> applyMode()
+            "DL" -> startDownload(i.getStringExtra("url") ?: DEF_MODEL_URL)
+            "PREVIEW" -> if (ready) say("ده صوتي الجديد يا ${userName()}")
+        }
+        return START_STICKY
+    }
+
+    private fun buildNotif(): Notification {
+        val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val wakePi = PendingIntent.getService(
+            this, 1, Intent(this, VoiceService::class.java).setAction("WAKE"),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val act = Notification.Action.Builder(
+            Icon.createWithResource(this, android.R.drawable.ic_btn_speak_now), "اسمعني", wakePi
+        ).build()
+        return Notification.Builder(this, "zill")
+            .setContentTitle(if (sleeping) "ظل نايم" else "ظل شغال")
+            .setContentText(if (sleeping) "الميكروفون مقفول. اضغط «اسمعني»" else "ناديني وقول: ${wakeName()}")
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentIntent(pi).addAction(act).setOngoing(true).build()
+    }
+
+    private fun startFg() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel("zill", "ظل", NotificationManager.IMPORTANCE_LOW))
+        val n = buildNotif()
+        if (Build.VERSION.SDK_INT >= 30) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        else startForeground(1, n)
+    }
+
+    private fun updateNotif() {
+        getSystemService(NotificationManager::class.java).notify(1, buildNotif())
+    }
+
+    // ===== وضع الاستعداد: "نداء" (يفضل سامع كلمة النداء) أو "نوم" (يقفل الميكروفون بعد دقيقة) =====
+    private fun sleepMode() = prefs.getString("standby", "wake") == "sleep"
+
+    private fun goSleep() {
+        sleeping = true; paused = true; session = false
+        stopRec()
+        Bus.state = 0
+        Bus.status = "الميكروفون مقفول\nاضغط على الكورة أو «اسمعني» في الإشعار"
+        updateNotif()
+    }
+
+    private fun unsleep() {
+        if (!sleeping && !paused) return
+        sleeping = false; paused = false
+        updateNotif()
+    }
+
+    private fun applyMode() {
+        if (sleepMode()) { if (!session && !speaking && askMode == 0 && !asking) goSleep() }
+        else { unsleep(); Bus.status = "ناديني: ${wakeName()}"; startIfIdle() }
+    }
+
+    private fun onIdleTick() {
+        checkTimeouts()
+        if (session) { h.postDelayed(idleR, 5000); return }
+        if (sleepMode() && !speaking && !thinking && askMode == 0 && !asking && queue.isEmpty()) goSleep()
+    }
+
+
+    // ===== تنزيل النموذج الأوفلاين (بيكمّل من حيث وقف لو النت قطع) =====
+    private var dlThread: Thread? = null
+
+    private fun startDownload(url: String) {
+        if (dlThread?.isAlive == true) return
+        Bus.dl = 0; Bus.dlErr = ""
+        dlThread = Thread {
+            val dest = LocalLlm.file(this)
+            val part = File(filesDir, "local_model.part")
+            try {
+                var have = if (part.exists()) part.length() else 0L
+                val c = URL(url).openConnection() as HttpURLConnection
+                c.connectTimeout = 20000
+                c.readTimeout = 30000
+                c.instanceFollowRedirects = true
+                if (have > 0) c.setRequestProperty("Range", "bytes=$have-")
+                val code = c.responseCode
+                if (code == 416) {
+                    part.renameTo(dest)
+                } else {
+                    if (code != 200 && code != 206) throw RuntimeException("HTTP $code")
+                    if (code == 200) have = 0
+                    val total = have + c.contentLengthLong
+                    if (total > 0 && filesDir.usableSpace < total - have + 50_000_000L)
+                        throw RuntimeException("مفيش مساحة كفاية على التليفون")
+                    var done = have
+                    var lastPct = -1
+                    c.inputStream.use { ins ->
+                        FileOutputStream(part, code == 206).use { out ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val r = ins.read(buf)
+                                if (r < 0) break
+                                out.write(buf, 0, r)
+                                done += r
+                                if (total > 0) {
+                                    val pct = (done * 100 / total).toInt()
+                                    if (pct != lastPct) { lastPct = pct; Bus.dl = pct }
+                                }
+                            }
+                        }
+                    }
+                    if (total > 0 && done < total) throw RuntimeException("التنزيل اتقطع، ابدأ تاني وهيكمّل")
+                    dest.delete()
+                    if (!part.renameTo(dest)) throw RuntimeException("ما قدرتش أحفظ النموذج")
+                }
+                LocalLlm.reset()
+                Bus.dl = -1
+                h.post {
+                    Bus.status = "النموذج الأوفلاين اتركّب"
+                    if (ready && !speaking) say("النموذج الأوفلاين اتركّب يا ${userName()}. جرب اسألني أي حاجة")
+                }
+            } catch (e: Exception) {
+                Bus.dl = -1
+                Bus.dlErr = e.message ?: e.javaClass.simpleName
+                h.post { Bus.status = "فشل تنزيل النموذج: ${Bus.dlErr}" }
+            }
+        }.also { it.start() }
+    }
+
+    private fun userName(): String {
+        val raw = prefs.getString("name", "") ?: ""
+        return raw.replace(Regex("^\\s*(?:يا\\s+)+"), "").trim()
+    }
+
+    private fun wakeName(): String = prefs.getString("wake", "ظل") ?: "ظل"
+    private fun touch() {
+        lastActive = SystemClock.elapsedRealtime()
+        h.removeCallbacks(idleR); h.postDelayed(idleR, sessionMs + 500)
+    }
+    private fun hasMic() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    override fun onInit(s: Int) {
+        if (s != TextToSpeech.SUCCESS) { Bus.status = "الصوت مش شغال"; return }
+        val r = tts.setLanguage(Locale("ar", "EG"))
+        if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) tts.setLanguage(Locale("ar"))
+        tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(id: String?) { Bus.state = 3 }
+            override fun onError(id: String?) { h.post { spoke() } }
+            override fun onDone(id: String?) { h.post { spoke() } }
+        })
+        ready = true
+        if (userName().isEmpty()) { asking = true; session = true; touch(); say("أنا ظل. اسمك إيه؟") }
+        else if (sleepMode()) goSleep()
+        else { Bus.status = "ناديني: ${wakeName()}"; startIfIdle() }
+    }
+
+    private fun applyVoice() {
+        val v = prefs.getString("voice", null) ?: return
+        if (v == curVoice) return
+        tts.voices?.firstOrNull { it.name == v }?.let { tts.setVoice(it); curVoice = v }
+    }
+
+    private fun say(t: String, shown: String = t, act: (() -> Unit)? = null) {
+        Bus.status = shown
+        stopRec()
+        speaking = true
+        after = act
+        applyVoice()
+        tts.setSpeechRate(prefs.getFloat("rate", 1.0f))
+        Bus.state = 3
+        tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "u")
+    }
+
+    private fun spoke() {
+        speaking = false
+        Bus.state = 0
+        touch()
+        val act = after
+        after = null
+        if (act != null) try { act() } catch (e: Exception) { Bus.status = "ما قدرتش أنفذ الأمر (${e.javaClass.simpleName})" }
+        h.postDelayed({ startIfIdle() }, 250)
+        if (queue.isNotEmpty() && askMode == 0) h.postDelayed({ pump() }, 400)
+    }
+
+    private fun wake() {
+        if (!ready) return
+        if (speaking) { tts.stop(); speaking = false; after = null }
+        sleeping = false; paused = false; busyRetries = 0; langIdx = 0
+        updateNotif()
+        session = true; touch()
+        Bus.status = "سامعك..."
+        startIfIdle()
+    }
+
+    private fun startIfIdle() {
+        if (ready && !paused && !speaking && !listening && hasMic()) listen()
+    }
+
+    private fun stopRec() {
+        recGen++
+        listening = false
+        rec?.destroy()
+        rec = null
+    }
+
+    private fun newRecognizer(): SpeechRecognizer {
+        val g = ComponentName(
+            "com.google.android.googlequicksearchbox",
+            "com.google.android.voicesearch.serviceapi.GoogleRecognitionService"
+        )
+        return try {
+            packageManager.getServiceInfo(g, 0)
+            SpeechRecognizer.createSpeechRecognizer(this, g)
+        } catch (e: Exception) {
+            SpeechRecognizer.createSpeechRecognizer(this)
+        }
+    }
+
+    private fun errText(e: Int): String = when (e) {
+        12, 13 -> "العربي مش متاح في خدمة التعرف على الكلام ($e)"
+        1, 2 -> "في مشكلة في النت ($e)"
+        9 -> "محتاج صلاحية الميكروفون ($e)"
+        10, 11 -> "الميكروفون بيعيد الاتصال ($e)"
+        else -> "خطأ في الميكروفون ($e). اضغط على الكورة"
+    }
+
+    private fun checkTimeouts() {
+        val now = SystemClock.elapsedRealtime()
+        if (askMode != 0 && now > askDeadline) {
+            if (askMode == 1) cur?.let { missed.add(it) }
+            cur = null; askMode = 0
+            scheduleRemind()
+        }
+        if (session && askMode == 0 && !asking && now - lastActive > sessionMs) {
+            session = false
+            Bus.status = "ناديني: ${wakeName()}"
+        }
+    }
+
+    private fun listen() {
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            paused = true; Bus.status = "مفيش خدمة تعرف على الكلام في التليفون"; return
+        }
+        stopRec()
+        val gen = recGen
+        listening = true
+        rec = newRecognizer().apply {
+            setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(p: Bundle?) {
+                    if (gen != recGen) return
+                    val on = session || askMode != 0
+                    Bus.state = if (on) 1 else 0
+                    Bus.status = if (on) "سامعك..." else idleText()
+                }
+                override fun onRmsChanged(v: Float) {
+                    if (gen == recGen) Bus.level = ((v + 2f) / 12f).coerceIn(0f, 1f)
+                }
+                override fun onEndOfSpeech() {
+                    if (gen == recGen && (session || askMode != 0)) { Bus.state = 2; Bus.status = "بفكر..." }
+                }
+                override fun onResults(r: Bundle) {
+                    if (gen != recGen) return
+                    listening = false; busyRetries = 0; errCount = 0
+                    handle(r.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: arrayListOf())
+                }
+                override fun onError(e: Int) {
+                    if (gen != recGen) return
+                    listening = false
+                    Bus.state = 0
+                    checkTimeouts()
+                    Bus.lastErr = e
+                    val d = if (session || askMode != 0) 300L else 700L
+                    when {
+                        (e == 12 || e == 13) && langIdx < langs.size - 1 -> { langIdx++; h.post { startIfIdle() } }
+                        e == 6 || e == 7 || e == 5 -> { errCount = 0; h.postDelayed({ startIfIdle() }, d) }
+                        e == 9 -> { paused = true; Bus.status = errText(e) }
+                        errCount < 12 -> {
+                            errCount++
+                            stopRec()
+                            if (errCount >= 3) Bus.status = errText(e)
+                            h.postDelayed({ startIfIdle() }, minOf(1000L * errCount, 8000L))
+                        }
+                        else -> {
+                            paused = true; Bus.status = errText(e)
+                            h.postDelayed({ if (!sleeping) { paused = false; errCount = 0; startIfIdle() } }, 60_000L)
+                        }
+                    }
+                }
+                override fun onBeginningOfSpeech() {}
+                override fun onBufferReceived(b: ByteArray?) {}
+                override fun onPartialResults(p: Bundle?) {}
+                override fun onEvent(t: Int, p: Bundle?) {}
+            })
+            startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, langs[langIdx])
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1000L)
+            })
+        }
+    }
+
+    private fun wakeWord(): String = Ar.norm(wakeName()).split(" ")[0]
+    private fun isWake(t: String) = Phon.wakeHit(t, wakeWord())
+    private fun hasWake(s: String) = Ar.norm(s).split(" ").any { isWake(it) }
+    private fun stripWake(s: String) =
+        Ar.norm(s).split(" ").filter { !isWake(it) && it != "يا" && it != "هاي" }.joinToString(" ").trim()
+    private fun idleText() = "ناديني: ${wakeName()}" + if (lastHeard.isEmpty()) "" else "\nسمعت: «$lastHeard»"
+
+    private fun handle(list: List<String>) {
+        val alts = list.filter { it.isNotBlank() }
+        if (alts.isEmpty()) { checkTimeouts(); h.postDelayed({ startIfIdle() }, 300); return }
+        val heard = alts[0]
+        if (asking) {
+            val name = heard.replace(Regex("^\\s*(?:(?:اسمي|إسمي|اسمى|انا|أنا|إنا|يا)\\s+)+"), "").trim()
+            if (name.isEmpty() || name.split(" ").size > 3) { say("ما سمعتش اسمك كويس، قوله تاني"); return }
+            prefs.edit().putString("name", name).apply()
+            asking = false
+            say("اتشرفت يا $name. ناديني بـ ${wakeName()} في أي وقت")
+            return
+        }
+        if (askMode != 0) { answerAsk(heard); return }
+        if (!session) {
+            if (alts.none { hasWake(it) }) { lastHeard = heard; Bus.status = idleText(); h.postDelayed({ startIfIdle() }, 200); return }
+            session = true; lastHeard = ""
+        }
+        touch()
+        val cl = alts.map { stripWake(it) }.filter { it.isNotBlank() }
+        if (cl.isEmpty()) { say("أيوه يا ${userName()}", "«$heard»"); return }
+        val n = cl[0]
+        if (listOf("مع السلامه", "سلام", "باي", "كفايه", "اسكت", "خلاص").any { n == it || n.startsWith("$it ") }) {
+            session = false
+            say("في رعاية الله يا ${userName()}", "«$heard»") { if (sleepMode()) goSleep() }
+            return
+        }
+        if ((n.contains("رسايل") || n.contains("رسائل") || n.contains("اشعارات")) &&
+            (n.contains("اقر") || n.contains("فيه") || n.contains("في ") || n.contains("عندي") || n.contains("جالي"))) {
+            readMissed(); return
+        }
+        cmds.chatOff = brain.enabled()
+        val res = cmds.runOrNull(cl)
+        if (res != null) { say(res.say, "«$heard»\n${res.say}", res.after); return }
+        if (brain.enabled()) { think(cl[0]); return }
+        val r = cmds.run(cl)
+        say(r.say, "«$heard»\n${r.say}")
+    }
+
+    private fun think(text: String) {
+        thinking = true
+        Bus.state = 2; Bus.status = "بفكر..."
+        Thread {
+            var ans: String? = null
+            var err = ""
+            try { ans = brain.ask(text) } catch (e: Exception) { err = e.message ?: e.javaClass.simpleName }
+            val a = ans
+            h.post {
+                thinking = false
+                if (a != null) say(a, "«$text»\n$a")
+                else say("مش قادر أوصل للذكاء يا ${userName()}", "خطأ: $err")
+            }
+        }.start()
+    }
+
+    // ===== الرسايل والإشعارات =====
+    fun onIncoming(m: Msg) {
+        h.post {
+            if (!seen.add(m.app + "|" + m.sender + "|" + m.text)) return@post
+            queue.addLast(m)
+            pump()
+        }
+    }
+
+    private fun busy() = speaking || thinking || askMode != 0 || asking ||
+        (session && SystemClock.elapsedRealtime() - lastActive < 8000)
+
+    private fun pump() {
+        if (queue.isEmpty()) return
+        if (busy()) { h.postDelayed({ pump() }, 3000); return }
+        val m = queue.removeFirst()
+        cur = m
+        unsleep()
+        askMode = 1; askTries = 0; session = true; touch()
+        askDeadline = SystemClock.elapsedRealtime() + 40_000
+        say("يا ${userName()}، ${m.sender} بعتلك رسالة على ${m.app}، أقراها؟")
+    }
+
+    private fun readMissed() {
+        if (missed.isEmpty()) { say("مفيش رسايل جديدة يا ${userName()}"); return }
+        val t = missed.joinToString(". ") { "${it.sender} بيقول: ${it.text}" }
+        missed.clear(); h.removeCallbacks(remindR)
+        say(t)
+    }
+
+    private fun scheduleRemind() {
+        h.removeCallbacks(remindR)
+        if (missed.isNotEmpty()) h.postDelayed(remindR, 30 * 60_000L)
+    }
+
+    private fun remindNow() {
+        if (missed.isEmpty()) return
+        val hr = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+        if (hr >= 23 || hr < 7) { h.postDelayed(remindR, 30 * 60_000L); return }
+        if (busy()) { h.postDelayed(remindR, 60_000L); return }
+        unsleep()
+        askMode = 2; askTries = 0; session = true; touch()
+        askDeadline = SystemClock.elapsedRealtime() + 40_000
+        val q = if (missed.size == 1) "لسه عندك رسالة من ${missed[0].sender} مقرتهاش، أقراها؟"
+                else "لسه عندك ${missed.size} رسايل مقرتهاش، أقراهم؟"
+        say("يا ${userName()}، $q")
+        scheduleRemind()
+    }
+
+    private fun postpone(speak: Boolean) {
+        val m = cur
+        if (askMode == 1 && m != null) missed.add(m)
+        cur = null; askMode = 0
+        scheduleRemind()
+        if (speak) say("تمام يا ${userName()}، هفكرك بعد نص ساعة")
+        else h.postDelayed({ startIfIdle() }, 200)
+    }
+
+    private fun answerAsk(heard: String) {
+        val n = Ar.norm(heard)
+        val t = n.split(" ")
+        val dismiss = n.contains("متفكر") || n.contains("ما تفكر") || n.contains("كفايه") || n.contains("الغي")
+        val later = n.contains("بعدين") || n.contains("فكرني") || n.contains("مش دلوقت")
+        val no = !later && t.any { it == "لا" || it == "لاء" || it == "كلا" } || n.contains("متقر") || n.contains("ما تقر")
+        val yes = !dismiss && !later && !no && (n.contains("اقر") || n.contains("قرا") || t.any { it in yesWords })
+        when {
+            dismiss -> {
+                if (askMode == 2) missed.clear()
+                cur = null; askMode = 0
+                if (missed.isEmpty()) h.removeCallbacks(remindR)
+                Bus.status = "تمام"
+                h.postDelayed({ startIfIdle() }, 200)
+            }
+            yes -> {
+                val m = cur
+                val txt = if (askMode == 1 && m != null) "${m.sender} بيقول: ${m.text}"
+                          else missed.joinToString(". ") { "${it.sender} بيقول: ${it.text}" }
+                if (askMode == 2) { missed.clear(); h.removeCallbacks(remindR) }
+                cur = null; askMode = 0
+                say(txt)
+            }
+            later -> postpone(true)
+            no -> postpone(false)
+            else -> {
+                askTries++
+                if (askTries >= 2) postpone(true) else say("أقراها ولا لأ؟")
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        h.removeCallbacksAndMessages(null)
+        stopRec()
+        if (::tts.isInitialized) tts.shutdown()
+        wl?.let { if (it.isHeld) it.release() }
+        Bus.service = null
+        super.onDestroy()
+    }
+}
