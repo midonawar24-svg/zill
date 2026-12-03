@@ -339,7 +339,8 @@ class MainActivity : Activity() {
             "سرعة الصوت",
             "مسح المحادثة الكتابية",
             "التحديثات (${if (prefs.getBoolean("auto_update", true)) "تلقائي" else "يدوي"})",
-            "مدة بقاء الميكروفون شغال (${prefs.getInt("session_sec", 60) / 60} دقيقة)"
+            "مدة بقاء الميكروفون شغال (${prefs.getInt("session_sec", 60) / 60} دقيقة)",
+            "التعرف على الكلام (أوفلاين / المحرك)"
         )
         AlertDialog.Builder(this).setTitle("الإعدادات").setItems(items) { _, i ->
             when (i) {
@@ -357,6 +358,7 @@ class MainActivity : Activity() {
                 11 -> clearChat()
                 12 -> updatesDialog()
                 13 -> sessionDialog()
+                14 -> sttDialog()
             }
         }.show()
     }
@@ -387,6 +389,41 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle(label).setView(e)
             .setPositiveButton("حفظ") { _, _ -> prefs.edit().putString(key, e.text.toString().trim()).apply(); updatesDialog() }
             .setNegativeButton("إلغاء", null).show()
+    }
+
+    private fun recognizers(): List<Pair<String, ComponentName>> {
+        val l = packageManager.queryIntentServices(Intent("android.speech.RecognitionService"), 0)
+        return l.map { Pair("${it.loadLabel(packageManager)} (${it.serviceInfo.packageName})",
+            ComponentName(it.serviceInfo.packageName, it.serviceInfo.name)) }
+    }
+
+    private fun sttDialog() {
+        val off = prefs.getBoolean("stt_offline", true)
+        val cur = prefs.getString("stt_service", null)
+        val items = arrayOf(
+            "التعرف أوفلاين أولا: ${if (off) "شغال" else "متوقف"} (اضغط للتغيير)",
+            "اختيار محرك التعرف (الحالي: ${if (cur == null) "تلقائي" else ComponentName.unflattenFromString(cur)?.packageName ?: "؟"})",
+            "تنزيل العربي أوفلاين (إعدادات الإدخال الصوتي)"
+        )
+        AlertDialog.Builder(this).setTitle("التعرف على الكلام").setItems(items) { _, i ->
+            when (i) {
+                0 -> { prefs.edit().putBoolean("stt_offline", !off).apply(); send("WAKE"); sttDialog() }
+                1 -> {
+                    val l = recognizers()
+                    val names = (listOf("تلقائي") + l.map { it.first }).toTypedArray()
+                    AlertDialog.Builder(this).setTitle("محرك التعرف").setItems(names) { _, k ->
+                        prefs.edit().apply {
+                            if (k == 0) remove("stt_service") else putString("stt_service", l[k - 1].second.flattenToString())
+                        }.apply()
+                        send("WAKE")
+                    }.show()
+                }
+                2 -> {
+                    Toast.makeText(this, "اختار «خدمات جوجل» ثم اللغات ثم نزّل العربي (مصر) للاستخدام بدون نت", Toast.LENGTH_LONG).show()
+                    go(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+                }
+            }
+        }.setNegativeButton("رجوع", null).show()
     }
 
     private fun sessionDialog() {
@@ -595,6 +632,8 @@ class MainActivity : Activity() {
             "الظهور فوق التطبيقات: $ov\n" +
             "استثناء البطارية: $bat\n" +
             "آخر خطأ ميكروفون: ${Bus.lastErr}\n" +
+            "محرك التعرف المستخدم: ${Bus.stt.ifEmpty { "لسه" }} | أوفلاين أولا: ${prefs.getBoolean("stt_offline", true)}\n" +
+            "محركات التعرف المتاحة: ${recognizers().joinToString { it.first }}\n" +
             "آخر مرات التطبيق وقف:\n${exitReasons()}"
         AlertDialog.Builder(this).setTitle("تشخيص").setMessage(msg).setPositiveButton("تمام", null).show()
     }

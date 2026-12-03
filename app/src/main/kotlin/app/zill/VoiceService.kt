@@ -40,6 +40,7 @@ object Bus {
     @Volatile var dlLabel = "بنزّل النموذج الأوفلاين"
     @Volatile var lastEngine = ""
     @Volatile var fg = false        // التطبيق مفتوح قدام المستخدم
+    @Volatile var stt = ""          // محرك التعرف على الكلام المستخدم
 }
 
 class Msg(val sender: String, val text: String, val app: String)
@@ -66,6 +67,10 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
     private var errCount = 0
     private var thinking = false
     private var sleeping = false
+    private var offOk = true        // لسه ينفع نطلب التعرف الأوفلاين
+    private var onDeviceOk = true   // لسه ينفع نستخدم المحرك اللي على الجهاز
+    private var usedOnDevice = false
+    private var netErr = 0
     private var lastEvt = 0L
     private var updThread: Thread? = null
     private val wdR: Runnable = Runnable { watchdog(); h.postDelayed(wdR, 10_000L) }
@@ -342,6 +347,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
         if (!ready) return
         if (speaking) { tts.stop(); speaking = false; after = null }
         sleeping = false; paused = false; busyRetries = 0; langIdx = 0
+        offOk = true; onDeviceOk = true; netErr = 0
         updateNotif()
         session = true; touch()
         Bus.status = "سامعك..."
@@ -359,24 +365,46 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
         rec = null
     }
 
+    private fun preferOffline(): Boolean = prefs.getBoolean("stt_offline", true) && offOk
+
     private fun newRecognizer(): SpeechRecognizer {
+        usedOnDevice = false
+        if (Build.VERSION.SDK_INT >= 33 && preferOffline() && onDeviceOk &&
+            SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
+            try {
+                val r = SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+                usedOnDevice = true; Bus.stt = "على الجهاز (أوفلاين)"
+                return r
+            } catch (e: Exception) {}
+        }
+        prefs.getString("stt_service", null)?.let { flat ->
+            ComponentName.unflattenFromString(flat)?.let { c ->
+                try {
+                    packageManager.getServiceInfo(c, 0)
+                    Bus.stt = c.packageName
+                    return SpeechRecognizer.createSpeechRecognizer(this, c)
+                } catch (e: Exception) {}
+            }
+        }
         val g = ComponentName(
             "com.google.android.googlequicksearchbox",
             "com.google.android.voicesearch.serviceapi.GoogleRecognitionService"
         )
         return try {
             packageManager.getServiceInfo(g, 0)
+            Bus.stt = "جوجل"
             SpeechRecognizer.createSpeechRecognizer(this, g)
         } catch (e: Exception) {
+            Bus.stt = "الافتراضي"
             SpeechRecognizer.createSpeechRecognizer(this)
         }
     }
 
     private fun errText(e: Int): String = when (e) {
-        12, 13 -> "العربي مش متاح في خدمة التعرف على الكلام ($e)"
-        1, 2 -> "في مشكلة في النت ($e)"
+        12, 13 -> "العربي مش متاح في خدمة التعرف على الكلام ($e). من ⚙ > التعرف على الكلام نزّل العربي"
+        1, 2, 4, 11 -> "التعرف على الكلام محتاج نت أو لغة أوفلاين ($e). من ⚙ > التعرف على الكلام نزّل العربي أوفلاين"
         9 -> "محتاج صلاحية الميكروفون ($e)"
-        10, 11 -> "الميكروفون بيعيد الاتصال ($e)"
+        10 -> "الميكروفون مشغول، بحاول تاني ($e)"
         else -> "خطأ في الميكروفون ($e). اضغط على الكورة"
     }
 
@@ -405,9 +433,9 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
             setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(p: Bundle?) {
                     if (gen != recGen) return
-                    val on = session || askMode != 0
+                    val on = session || askMode != 0 || Bus.fg
                     Bus.state = if (on) 1 else 0
-                    Bus.status = if (on) "سامعك..." else idleText()
+                    Bus.status = if (on) "سامعك... قول أمرك" else idleText()
                 }
                 override fun onRmsChanged(v: Float) {
                     if (gen == recGen) { lastEvt = SystemClock.elapsedRealtime(); Bus.level = ((v + 2f) / 12f).coerceIn(0f, 1f) }
@@ -427,7 +455,11 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
                     checkTimeouts()
                     Bus.lastErr = e
                     val d = if (session || askMode != 0) 300L else 700L
+                    if (e == 1 || e == 2 || e == 4 || e == 11) netErr++ else if (e != 5) netErr = 0
                     when {
+                        (e == 12 || e == 13) && usedOnDevice -> { onDeviceOk = false; h.post { startIfIdle() } }
+                        (e == 12 || e == 13) && offOk && prefs.getBoolean("stt_offline", true) -> { offOk = false; h.post { startIfIdle() } }
+                        (e == 1 || e == 2 || e == 4 || e == 11) && netErr >= 2 && usedOnDevice -> { onDeviceOk = false; stopRec(); h.postDelayed({ startIfIdle() }, 500) }
                         (e == 12 || e == 13) && langIdx < langs.size - 1 -> { langIdx++; h.post { startIfIdle() } }
                         e == 6 || e == 7 || e == 5 -> { errCount = 0; h.postDelayed({ startIfIdle() }, d) }
                         e == 9 -> { paused = true; Bus.status = errText(e) }
@@ -452,6 +484,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, langs[langIdx])
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline())
                 putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1000L)
@@ -479,10 +512,11 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
             return
         }
         if (askMode != 0) { answerAsk(heard); return }
-        if (!session) {
+        if (!session && !Bus.fg) {
             if (alts.none { hasWake(it) }) { lastHeard = heard; Bus.status = idleText(); h.postDelayed({ startIfIdle() }, 200); return }
             session = true; lastHeard = ""
         }
+        session = true
         touch()
         val cl = alts.map { stripWake(it) }.filter { it.isNotBlank() }
         if (cl.isEmpty()) { say("أيوه يا ${userName()}", "«$heard»"); return }
