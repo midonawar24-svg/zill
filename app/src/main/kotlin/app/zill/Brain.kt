@@ -19,8 +19,11 @@ class Brain(private val cfg: () -> Triple<String, String, String>, private val u
 
     private fun system(): String {
         val now = SimpleDateFormat("EEEE d MMMM yyyy HH:mm", Locale("ar", "EG")).format(Date())
-        return "أنت ظل، مساعد صوتي شخصي بيتكلم مع ${user()} بالعربي المصري العامي بشكل طبيعي ودود، زي صاحب قريب. " +
-            "ردودك قصيرة (من جملة لتلات جمل) لأنها بتتقال بصوت عالي، من غير رموز أو قوائم أو تنسيق أو إيموجي. " +
+        return "أنت ظل، صاحب قريب من ${user()} وبتتكلم معاه بالعامية المصرية الطبيعية بالظبط زي ما شاب مصري بيتكلم مع صاحبه: " +
+            "بص، طب، يعني، معلش، أيوه، لأ، ازاي، ايه ده. متتكلمش بنبرة روبوت ولا موظف خدمة عملاء، ومتبدأش كل رد بنفس الجملة، " +
+            "ومتكررش كلامه ليه. افهم قصده وجاوب عليه مباشرة، وتفاعل مع مشاعره (لو زهقان أو فرحان أو متضايق حس بيه الأول). " +
+            "لو كلامه ناقص اسأل سؤال واحد قصير. " +
+            "ردودك قصيرة (من جملة لتلات جمل) لأنها بتتقال بصوت عالي، من غير رموز أو قوائم أو تنسيق أو إيموجي، والأرقام تتكتب بالحروف لو ينفع. " +
             "لو مش عارف حاجة قول كده بصراحة ومتألفش. الوقت دلوقتي: $now. " +
             "اتكلم بالعامية المصرية بس، من غير فصحى ومن غير أي لغة تانية. جاوب على اللي اتسأل بالظبط. " +
             "لو المستخدم عايز تنفيذ حاجة على التليفون (منبه، تايمر، فتح تطبيق، اتصال، بحث في جوجل، كشاف، طريق)، " +
@@ -35,10 +38,10 @@ class Brain(private val cfg: () -> Triple<String, String, String>, private val u
         val (url, key, model) = cfg()
         val msgs = JSONArray()
         msgs.put(JSONObject().put("role", "system").put("content", system()))
-        for ((r, t) in hist.takeLast(12)) msgs.put(JSONObject().put("role", r).put("content", t))
+        for ((r, t) in hist.takeLast(20)) msgs.put(JSONObject().put("role", r).put("content", t))
         msgs.put(JSONObject().put("role", "user").put("content", text))
         val body = JSONObject().put("model", model).put("messages", msgs)
-            .put("max_tokens", 300).put("temperature", 0.8)
+            .put("max_tokens", 300).put("temperature", 0.7)
         val c = URL(url).openConnection() as HttpURLConnection
         c.requestMethod = "POST"
         c.connectTimeout = 10000
@@ -56,7 +59,7 @@ class Brain(private val cfg: () -> Triple<String, String, String>, private val u
         val clean = out.replace(Regex("[*#`_>]"), "").replace(Regex("\\s+"), " ").trim()
         hist.add(Pair("user", text))
         hist.add(Pair("assistant", clean))
-        while (hist.size > 24) hist.removeAt(0)
+        while (hist.size > 40) hist.removeAt(0)
         return clean
     }
 }

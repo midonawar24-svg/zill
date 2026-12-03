@@ -2,6 +2,9 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+val runNo: Int? = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
+val vcode: Int = (runNo?.plus(1000)) ?: 9
+
 android {
     namespace = "app.zill"
     compileSdk = 35
@@ -9,8 +12,9 @@ android {
         applicationId = "app.zill"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.9"
+        versionCode = vcode
+        versionName = "0.9.$vcode"
+        buildConfigField("String", "GH_REPO", "\"${System.getenv("GITHUB_REPOSITORY") ?: ""}\"")
         ndk { abiFilters += "arm64-v8a" }
     }
     signingConfigs {
@@ -24,6 +28,7 @@ android {
     buildTypes {
         getByName("debug") { signingConfig = signingConfigs.getByName("dbg") }
     }
+    buildFeatures { buildConfig = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

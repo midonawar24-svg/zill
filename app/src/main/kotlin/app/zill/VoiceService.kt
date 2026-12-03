@@ -37,6 +37,9 @@ object Bus {
     @Volatile var lastErr = 0
     @Volatile var dl = -1          // نسبة تنزيل النموذج الأوفلاين (-1 = مفيش تنزيل)
     @Volatile var dlErr = ""
+    @Volatile var dlLabel = "بنزّل النموذج الأوفلاين"
+    @Volatile var lastEngine = ""
+    @Volatile var fg = false        // التطبيق مفتوح قدام المستخدم
 }
 
 class Msg(val sender: String, val text: String, val app: String)
@@ -63,11 +66,15 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
     private var errCount = 0
     private var thinking = false
     private var sleeping = false
+    private var lastEvt = 0L
+    private var updThread: Thread? = null
+    private val wdR = Runnable { watchdog(); h.postDelayed(wdR, 10_000L) }
+    private val updR = Runnable { checkUpdate(false); h.postDelayed(updR, 6 * 3600_000L) }
     private val idleR = Runnable { onIdleTick() }
     private val brain: Engine = Engines.create(this, { Engines.cfgOf(prefs) }, { userName() }, { prefs.getString("engine", "auto") ?: "auto" })
     private var after: (() -> Unit)? = null
     private val langs = listOf("ar-EG", "ar")
-    private val sessionMs = 60_000L
+    private fun sessionMs(): Long = prefs.getInt("session_sec", 60) * 1000L
     private val queue = ArrayDeque<Msg>()
     private val missed = ArrayList<Msg>()
     private val seen = HashSet<String>()
@@ -87,6 +94,8 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
         wl = (getSystemService(POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "zill:svc").apply { acquire() }
         tts = TextToSpeech(this, this)
+        h.postDelayed(wdR, 10_000L)
+        h.postDelayed(updR, 30_000L)
     }
 
     override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
@@ -95,6 +104,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
             "WAKE" -> wake()
             "MODE" -> applyMode()
             "DL" -> startDownload(i.getStringExtra("url") ?: DEF_MODEL_URL)
+            "UPD" -> checkUpdate(true)
             "PREVIEW" -> if (ready) say("ده صوتي الجديد يا ${userName()}")
         }
         return START_STICKY
@@ -162,7 +172,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
 
     private fun startDownload(url: String) {
         if (dlThread?.isAlive == true) return
-        Bus.dl = 0; Bus.dlErr = ""
+        Bus.dl = 0; Bus.dlErr = ""; Bus.dlLabel = "بنزّل النموذج الأوفلاين"
         dlThread = Thread {
             val dest = LocalLlm.file(this)
             val part = File(filesDir, "local_model.part")
@@ -206,6 +216,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
                 LocalLlm.reset()
                 Bus.dl = -1
                 h.post {
+                    prefs.edit().putString("model_url", url).putString("model_name", url.substringAfterLast('/').substringBefore("_multi")).apply()
                     Bus.status = "النموذج الأوفلاين اتركّب"
                     if (ready && !speaking) say("النموذج الأوفلاين اتركّب يا ${userName()}. جرب اسألني أي حاجة")
                 }
@@ -213,6 +224,61 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
                 Bus.dl = -1
                 Bus.dlErr = e.message ?: e.javaClass.simpleName
                 h.post { Bus.status = "فشل تنزيل النموذج: ${Bus.dlErr}" }
+            }
+        }.also { it.start() }
+    }
+
+    // ===== حارس: لو الميكروفون وقف أو علّق من غير ما حد يطلب، يرجّعه =====
+    private fun watchdog() {
+        val now = SystemClock.elapsedRealtime()
+        if (listening && now - lastEvt > 45_000L) stopRec()
+        if (!paused && !sleeping && !speaking && !listening && !thinking && ready) startIfIdle()
+    }
+
+    // ===== التحديث التلقائي من جيت هاب =====
+    private fun checkUpdate(manual: Boolean) {
+        if (!manual && !prefs.getBoolean("auto_update", true)) return
+        if (updThread?.isAlive == true) return
+        val repo = Updater.repo(prefs)
+        if (repo.isBlank()) {
+            if (manual) h.post { say("لسه ما حددتش ريبو جيت هاب للتحديثات. من الإعدادات اختار التحديثات") }
+            return
+        }
+        val token = Updater.token(prefs)
+        updThread = Thread {
+            try {
+                val info = Updater.latest(repo, token)
+                val cur = Updater.currentCode(this)
+                if (info == null || info.code <= cur) {
+                    if (manual) h.post { say("إنت على آخر نسخة يا ${userName()}") }
+                    return@Thread
+                }
+                h.post {
+                    Bus.status = "فيه تحديث جديد، بنزّله"
+                    if (ready && !speaking && !session && askMode == 0) say("فيه تحديث جديد يا ${userName()}، بنزّله دلوقتي")
+                }
+                val f = File(cacheDir, "update.apk")
+                Bus.dlLabel = "بنزّل التحديث"
+                Bus.dl = 0
+                Updater.download(info, token, f) { Bus.dl = it }
+                Bus.dl = -1
+                if (!packageManager.canRequestPackageInstalls()) {
+                    val pi = PendingIntent.getActivity(
+                        this, 8,
+                        Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, android.net.Uri.parse("package:$packageName"))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                        PendingIntent.FLAG_IMMUTABLE
+                    )
+                    Updater.notify(this, "التحديث نزل", "اضغط واسمح لظل بتثبيت التطبيقات، وبعدين قول لي: فيه تحديث؟", pi)
+                    h.post { say("نزّلت التحديث، بس محتاج تسمحلي أثبّت تطبيقات. شوف الإشعار") }
+                    return@Thread
+                }
+                h.post { say("التحديث نزل يا ${userName()}، بثبّته دلوقتي") }
+                Thread.sleep(4000)
+                Updater.install(this, f)
+            } catch (e: Exception) {
+                Bus.dl = -1
+                if (manual) h.post { say("ما قدرتش أفحص التحديثات: ${e.message ?: e.javaClass.simpleName}") }
             }
         }.also { it.start() }
     }
@@ -225,7 +291,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
     private fun wakeName(): String = prefs.getString("wake", "ظل") ?: "ظل"
     private fun touch() {
         lastActive = SystemClock.elapsedRealtime()
-        h.removeCallbacks(idleR); h.postDelayed(idleR, sessionMs + 500)
+        h.removeCallbacks(idleR); h.postDelayed(idleR, sessionMs() + 500)
     }
     private fun hasMic() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
@@ -321,7 +387,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
             cur = null; askMode = 0
             scheduleRemind()
         }
-        if (session && askMode == 0 && !asking && now - lastActive > sessionMs) {
+        if (session && askMode == 0 && !asking && now - lastActive > sessionMs()) {
             session = false
             Bus.status = "ناديني: ${wakeName()}"
         }
@@ -334,6 +400,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
         stopRec()
         val gen = recGen
         listening = true
+        lastEvt = SystemClock.elapsedRealtime()
         rec = newRecognizer().apply {
             setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(p: Bundle?) {
@@ -343,7 +410,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
                     Bus.status = if (on) "سامعك..." else idleText()
                 }
                 override fun onRmsChanged(v: Float) {
-                    if (gen == recGen) Bus.level = ((v + 2f) / 12f).coerceIn(0f, 1f)
+                    if (gen == recGen) { lastEvt = SystemClock.elapsedRealtime(); Bus.level = ((v + 2f) / 12f).coerceIn(0f, 1f) }
                 }
                 override fun onEndOfSpeech() {
                     if (gen == recGen && (session || askMode != 0)) { Bus.state = 2; Bus.status = "بفكر..." }
@@ -420,6 +487,10 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
         val cl = alts.map { stripWake(it) }.filter { it.isNotBlank() }
         if (cl.isEmpty()) { say("أيوه يا ${userName()}", "«$heard»"); return }
         val n = cl[0]
+        if (n.contains("تحديث") && listOf("فيه", "في ", "اتحقق", "شوف", "دور", "نزل", "جديد", "حدث", "فحص").any { n.contains(it) }) {
+            say("حاضر، بفحص التحديثات", "«$heard»") { checkUpdate(true) }
+            return
+        }
         val sk = cl.maxOf { stopKind(it) }
         if (sk > 0) {
             session = false

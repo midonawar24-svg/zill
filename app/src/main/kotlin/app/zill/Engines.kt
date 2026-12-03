@@ -41,10 +41,27 @@ object LocalLlm {
         return m
     }
 
+    fun isLoaded(): Boolean = llm != null
+
+    /** بيتنفذ جوه عملية :llm بس (مش في عملية التطبيق الأساسية) */
+    @Synchronized
+    fun generate(ctx: Context, prompt: String): String {
+        val so = LlmInferenceSession.LlmInferenceSessionOptions.builder()
+            .setTopK(20).setTemperature(0.3f).build()
+        val sess = LlmInferenceSession.createFromOptions(get(ctx), so)
+        try {
+            sess.addQueryChunk(prompt)
+            return sess.generateResponse()
+        } finally {
+            try { sess.close() } catch (e: Throwable) {}
+        }
+    }
+
     @Synchronized
     fun reset() {
         try { llm?.close() } catch (e: Throwable) {}
         llm = null
+        LlmBridge.release()
     }
 
     fun delete(ctx: Context) {
@@ -87,17 +104,7 @@ class LocalEngine(private val ctx: Context, private val user: () -> String) : En
 
     override fun ask(text: String): String {
         val p = prompt(text)
-        val raw = synchronized(LocalLlm) {
-            val so = LlmInferenceSession.LlmInferenceSessionOptions.builder()
-                .setTopK(20).setTemperature(0.3f).build()
-            val sess = LlmInferenceSession.createFromOptions(LocalLlm.get(ctx), so)
-            try {
-                sess.addQueryChunk(p)
-                sess.generateResponse()
-            } finally {
-                try { sess.close() } catch (e: Throwable) {}
-            }
-        }
+        val raw = LlmBridge.ask(ctx, p)
         val out = raw.replace("<|im_end|>", "").replace("<|endoftext|>", "").replace("<|im_start|>", "")
             .replace(Regex("[*#`_>]"), "").replace(Regex("\\s+"), " ").trim()
         if (out.isEmpty()) throw RuntimeException("النموذج رجّع رد فاضي")
@@ -122,7 +129,11 @@ class Router(private val local: Engine, private val online: Engine, private val 
         var last: Throwable? = null
         for (e in order) {
             if (!e.enabled()) continue
-            try { return e.ask(text) } catch (t: Throwable) { last = t }
+            try {
+                val a = e.ask(text)
+                Bus.lastEngine = if (e === online) "أونلاين" else "أوفلاين"
+                return a
+            } catch (t: Throwable) { last = t }
         }
         throw RuntimeException(last?.message ?: last?.javaClass?.simpleName ?: "مفيش محرك ذكاء شغال")
     }
@@ -134,6 +145,23 @@ object Engines {
         p.getString("api_key", "") ?: "",
         p.getString("api_model", DEF_MODEL) ?: DEF_MODEL
     )
+
+    /** وصف المحرك اللي شغال دلوقتي */
+    fun activeText(ctx: Context, p: SharedPreferences): String {
+        val cfg = cfgOf(p)
+        val on = cfg.second.isNotBlank()
+        val off = LocalLlm.installed(ctx)
+        val m = p.getString("engine", "auto") ?: "auto"
+        val onlineFirst = m == "online" || (m == "auto" && on)
+        val onName: String? = if (on) "أونلاين (${cfg.third})" else null
+        val offName: String? = if (off) "أوفلاين (${p.getString("model_name", "نموذج محلي")}، ${LocalLlm.sizeMb(ctx)} ميجا)" else null
+        val order = (if (onlineFirst) listOf(onName, offName) else listOf(offName, onName)).filterNotNull()
+        if (order.isEmpty()) return "مفيش ذكاء متفعّل (حط مفتاح API أو نزّل نموذج)"
+        var t = "الشغال: ${order[0]}"
+        if (order.size > 1) t += " — احتياطي: ${order[1]}"
+        if (Bus.lastEngine.isNotEmpty()) t += "\nآخر رد جه من: ${Bus.lastEngine}"
+        return t
+    }
 
     /** كل الـ lambdas بتتقرأ وقت الاستخدام (مش وقت الإنشاء) عشان نقدر نعمله قبل ما الـ Context يجهز */
     fun create(

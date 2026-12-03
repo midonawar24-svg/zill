@@ -188,8 +188,11 @@ class MainActivity : Activity() {
         startSvc()
     }
 
-    override fun onResume() { super.onResume(); startSvc(); h.post(tick) }
-    override fun onPause() { h.removeCallbacks(tick); super.onPause() }
+    override fun onResume() {
+        super.onResume(); Bus.fg = true; startSvc(); h.post(tick)
+        input.hint = "اكتب رسالتك... (" + Engines.activeText(this, prefs).substringBefore("\n").substringBefore(" — ") + ")"
+    }
+    override fun onPause() { Bus.fg = false; h.removeCallbacks(tick); super.onPause() }
 
     private fun startSvc() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
@@ -334,7 +337,9 @@ class MainActivity : Activity() {
             "الذكاء الأوفلاين (على التليفون)",
             "تشخيص",
             "سرعة الصوت",
-            "مسح المحادثة الكتابية"
+            "مسح المحادثة الكتابية",
+            "التحديثات (${if (prefs.getBoolean("auto_update", true)) "تلقائي" else "يدوي"})",
+            "مدة بقاء الميكروفون شغال (${prefs.getInt("session_sec", 60) / 60} دقيقة)"
         )
         AlertDialog.Builder(this).setTitle("الإعدادات").setItems(items) { _, i ->
             when (i) {
@@ -350,16 +355,54 @@ class MainActivity : Activity() {
                 9 -> diag()
                 10 -> rateDialog()
                 11 -> clearChat()
+                12 -> updatesDialog()
+                13 -> sessionDialog()
             }
         }.show()
     }
 
     // ===== الذكاء الأوفلاين =====
+    // ===== التحديثات =====
+    private fun updatesDialog() {
+        val auto = prefs.getBoolean("auto_update", true)
+        val repo = Updater.repo(prefs).ifEmpty { "مش محدد" }
+        val items = arrayOf(
+            "افحص دلوقتي (النسخة الحالية: ${ver()})",
+            "التحديث التلقائي: ${if (auto) "شغال" else "متوقف"} (اضغط للتغيير)",
+            "ريبو جيت هاب: $repo",
+            "توكن جيت هاب (للريبو الخاص بس): ${if (Updater.token(prefs).isEmpty()) "مفيش" else "محفوظ"}"
+        )
+        AlertDialog.Builder(this).setTitle("التحديثات").setItems(items) { _, i ->
+            when (i) {
+                0 -> { startSvc(); send("UPD"); Toast.makeText(this, "بفحص التحديثات...", Toast.LENGTH_SHORT).show() }
+                1 -> { prefs.edit().putBoolean("auto_update", !auto).apply(); updatesDialog() }
+                2 -> textPref("ريبو جيت هاب (اسم/ريبو)", "gh_repo", Updater.repo(prefs))
+                3 -> textPref("توكن جيت هاب", "gh_token", Updater.token(prefs))
+            }
+        }.setNegativeButton("رجوع", null).show()
+    }
+
+    private fun textPref(label: String, key: String, cur: String) {
+        val e = EditText(this).apply { hint = label; setText(cur); setSingleLine() }
+        AlertDialog.Builder(this).setTitle(label).setView(e)
+            .setPositiveButton("حفظ") { _, _ -> prefs.edit().putString(key, e.text.toString().trim()).apply(); updatesDialog() }
+            .setNegativeButton("إلغاء", null).show()
+    }
+
+    private fun sessionDialog() {
+        val mins = intArrayOf(1, 3, 5, 10, 30)
+        AlertDialog.Builder(this).setTitle("بعد قد إيه من آخر كلام الميكروفون يقفل؟")
+            .setItems(arrayOf("دقيقة", "3 دقايق", "5 دقايق", "10 دقايق", "نص ساعة")) { _, i ->
+                prefs.edit().putInt("session_sec", mins[i] * 60).apply()
+                Toast.makeText(this, "اتحفظ", Toast.LENGTH_SHORT).show()
+            }.show()
+    }
+
     private fun offlineDialog() {
         val mode = prefs.getString("engine", "auto") ?: "auto"
         val modeTxt = when (mode) { "online" -> "أونلاين أولا"; "local" -> "أوفلاين أولا"; else -> "تلقائي" }
         val items = arrayOf(
-            "الحالة: ${LocalLlm.status(this)}${if (Bus.dl >= 0) " — بينزل ${Bus.dl}%" else ""}",
+            "${Engines.activeText(this, prefs)}\nالنموذج: ${LocalLlm.status(this)}${if (Bus.dl >= 0) " — بينزل ${Bus.dl}%" else ""}",
             "تنزيل نموذج صغير Qwen2.5 0.5B (550 ميجا، عربيه ضعيف)",
             "تنزيل نموذج أقوى Qwen2.5 1.5B (حوالي 1.6 جيجا، واي فاي)",
             "تنزيل من رابط مخصص (.task)",
@@ -385,6 +428,17 @@ class MainActivity : Activity() {
 
     private fun startModelDownload(url: String) {
         if (Bus.dl >= 0) { Toast.makeText(this, "فيه تنزيل شغال دلوقتي", Toast.LENGTH_SHORT).show(); return }
+        if (LocalLlm.installed(this) && prefs.getString("model_url", "") == url) {
+            AlertDialog.Builder(this).setTitle("النموذج موجود بالفعل")
+                .setMessage("${prefs.getString("model_name", "النموذج")} متنزّل (${LocalLlm.sizeMb(this)} ميجا) وجاهز.\n${Engines.activeText(this, prefs)}")
+                .setPositiveButton("تمام", null)
+                .setNegativeButton("نزّله تاني") { _, _ -> downloadNow(url) }.show()
+            return
+        }
+        downloadNow(url)
+    }
+
+    private fun downloadNow(url: String) {
         startSvc()
         startService(Intent(this, VoiceService::class.java).setAction("DL").putExtra("url", url))
         Toast.makeText(this, "بدأ التنزيل. تابع النسبة في الشاشة الصوتية", Toast.LENGTH_LONG).show()
@@ -517,6 +571,8 @@ class MainActivity : Activity() {
         } catch (e: Exception) { false }
         val msg = "النسخة: ${ver()}\n" +
             "النموذج الأوفلاين: ${LocalLlm.status(this)}\n" +
+            "${Engines.activeText(this, prefs)}\n" +
+            "ريبو التحديث: ${Updater.repo(prefs).ifEmpty { "مش محدد" }}\n" +
             "تطبيقات شايفها: ${apps.size}\n" +
             "واتساب (بالاسم): ${wa.joinToString().ifEmpty { "مفيش" }}\n" +
             "واتساب (بالحزمة): ${waPkg.joinToString().ifEmpty { "مفيش" }}\n" +
