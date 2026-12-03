@@ -403,7 +403,8 @@ class MainActivity : Activity() {
         val items = arrayOf(
             "التعرف أوفلاين أولا: ${if (off) "شغال" else "متوقف"} (اضغط للتغيير)",
             "اختيار محرك التعرف (الحالي: ${if (cur == null) "تلقائي" else ComponentName.unflattenFromString(cur)?.packageName ?: "؟"})",
-            "تنزيل العربي أوفلاين (إعدادات الإدخال الصوتي)"
+            "تنزيل العربي أوفلاين (إعدادات الإدخال الصوتي)",
+            "كتم صوت بيب الميكروفون: ${if (prefs.getBoolean("mute_beep", true)) "شغال" else "متوقف"} (اضغط للتغيير)"
         )
         AlertDialog.Builder(this).setTitle("التعرف على الكلام").setItems(items) { _, i ->
             when (i) {
@@ -421,6 +422,10 @@ class MainActivity : Activity() {
                 2 -> {
                     Toast.makeText(this, "اختار «خدمات جوجل» ثم اللغات ثم نزّل العربي (مصر) للاستخدام بدون نت", Toast.LENGTH_LONG).show()
                     go(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+                }
+                3 -> {
+                    prefs.edit().putBoolean("mute_beep", !prefs.getBoolean("mute_beep", true)).apply()
+                    sttDialog()
                 }
             }
         }.setNegativeButton("رجوع", null).show()

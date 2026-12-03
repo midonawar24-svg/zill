@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -67,6 +68,8 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
     private var errCount = 0
     private var thinking = false
     private var sleeping = false
+    private var beepMuted = false
+    private val muteR: Runnable = Runnable { checkMute(); h.postDelayed(muteR, 2000L) }
     private var offOk = true        // لسه ينفع نطلب التعرف الأوفلاين
     private var onDeviceOk = true   // لسه ينفع نستخدم المحرك اللي على الجهاز
     private var usedOnDevice = false
@@ -98,7 +101,9 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
         cmds = Commands(this) { userName() }
         wl = (getSystemService(POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "zill:svc").apply { acquire() }
+        unmuteBeep(force = true)
         tts = TextToSpeech(this, this)
+        h.postDelayed(muteR, 2000L)
         h.postDelayed(wdR, 10_000L)
         h.postDelayed(updR, 30_000L)
     }
@@ -149,6 +154,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
     private fun goSleep() {
         sleeping = true; paused = true; session = false
         stopRec()
+        unmuteBeep()
         Bus.state = 0
         Bus.status = "الميكروفون مقفول\nاضغط على الكورة أو «اسمعني» في الإشعار"
         updateNotif()
@@ -324,6 +330,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
     private fun say(t: String, shown: String = t, act: (() -> Unit)? = null) {
         Bus.status = shown
         stopRec()
+        unmuteBeep()
         speaking = true
         after = act
         applyVoice()
@@ -356,6 +363,36 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
 
     private fun startIfIdle() {
         if (ready && !paused && !speaking && !listening && hasMic()) listen()
+    }
+
+    // ===== كتم صوت "بيب" فتح وقفل الميكروفون =====
+    private fun audio(): AudioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+
+    /** بيكتم قناة الميديا بس وإحنا بنسمع، عشان صوت بيب خدمة التعرف ما يتسمعش */
+    private fun muteBeep() {
+        if (beepMuted || speaking || !prefs.getBoolean("mute_beep", true)) return
+        try {
+            val a = audio()
+            if (a.isMusicActive) return          // فيه حاجة شغالة، منكتمهاش
+            a.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
+            beepMuted = true
+            prefs.edit().putBoolean("beep_flag", true).apply()
+        } catch (e: Exception) {}
+    }
+
+    private fun unmuteBeep(force: Boolean = false) {
+        if (!beepMuted && !(force && prefs.getBoolean("beep_flag", false))) return
+        try { audio().adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0) } catch (e: Exception) {}
+        beepMuted = false
+        prefs.edit().putBoolean("beep_flag", false).apply()
+    }
+
+    /** لو حد شغّل ميديا وإحنا كاتمين، نفك الكتم فورا */
+    private fun checkMute() {
+        if (beepMuted) {
+            if (paused || sleeping) { unmuteBeep(); return }
+            try { if (audio().isMusicActive) unmuteBeep() } catch (e: Exception) {}
+        }
     }
 
     private fun stopRec() {
@@ -426,6 +463,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
             paused = true; Bus.status = "مفيش خدمة تعرف على الكلام في التليفون"; return
         }
         stopRec()
+        muteBeep()
         val gen = recGen
         listening = true
         lastEvt = SystemClock.elapsedRealtime()
@@ -680,6 +718,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
     override fun onDestroy() {
         h.removeCallbacksAndMessages(null)
         stopRec()
+        unmuteBeep(force = true)
         if (::tts.isInitialized) tts.shutdown()
         wl?.let { if (it.isHeld) it.release() }
         Bus.service = null
