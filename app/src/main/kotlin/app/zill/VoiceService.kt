@@ -41,6 +41,7 @@ object Bus {
     @Volatile var dlLabel = "بنزّل النموذج الأوفلاين"
     @Volatile var lastEngine = ""
     @Volatile var fg = false        // التطبيق مفتوح قدام المستخدم
+    @Volatile var sendUntil = 0L      // مهلة الإرسال التلقائي على واتساب
     @Volatile var stt = ""          // محرك التعرف على الكلام المستخدم
 }
 
@@ -70,6 +71,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
     private var sleeping = false
     private var beepMuted = false
     private val muteR: Runnable = Runnable { checkMute(); h.postDelayed(muteR, 2000L) }
+    private var pendingRes: Res? = null
     private var offOk = true        // لسه ينفع نطلب التعرف الأوفلاين
     private var onDeviceOk = true   // لسه ينفع نستخدم المحرك اللي على الجهاز
     private var usedOnDevice = false
@@ -449,7 +451,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
         val now = SystemClock.elapsedRealtime()
         if (askMode != 0 && now > askDeadline) {
             if (askMode == 1) cur?.let { missed.add(it) }
-            cur = null; askMode = 0
+            cur = null; askMode = 0; pendingRes = null
             scheduleRemind()
         }
         if (session && askMode == 0 && !asking && now - lastActive > sessionMs()) {
@@ -579,7 +581,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
         }
         cmds.chatOff = brain.enabled()
         val res = cmds.runOrNull(cl)
-        if (res != null) { say(res.say, "«$heard»\n${res.say}", res.after); return }
+        if (res != null) { deliver(res, "«$heard»\n${res.say}"); return }
         if (brain.enabled()) { think(cl[0]); return }
         val r = cmds.run(cl)
         say(r.say, "«$heard»\n${r.say}")
@@ -617,7 +619,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
                 val c = if (a != null) extractCmd(a) else null
                 if (c != null) {
                     val r = cmds.runOrNull(listOf(c))
-                    if (r != null) say(r.say, "«$text»\n${r.say}", r.after)
+                    if (r != null) deliver(r, "«$text»\n${r.say}")
                     else say("فهمت إنك عايز تنفذ حاجة بس ما قدرتش أنفذها يا ${userName()}", "«$text»\nCMD: $c")
                 } else if (a != null) say(a, "«$text»\n$a")
                 else say("مش قادر أوصل للذكاء يا ${userName()}", "خطأ: $err")
@@ -683,7 +685,29 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
         else h.postDelayed({ startIfIdle() }, 200)
     }
 
+    /** بيسلّم نتيجة أمر: لو محتاجة تأكيد بيسأل الأول */
+    private fun deliver(r: Res, shown: String) {
+        if (!r.confirm) { say(r.say, shown, r.after); return }
+        pendingRes = r
+        askMode = 3; askTries = 0; session = true; touch()
+        askDeadline = SystemClock.elapsedRealtime() + 25_000
+        say(r.say, shown)
+    }
+
+    private fun answerConfirm(heard: String) {
+        val t = Ar.norm(heard).split(" ")
+        val no = t.any { it in setOf("لا", "لاء", "الغي", "كنسل", "بلاش", "وقف", "لغي", "مش") } || Ar.norm(heard).contains("مش عايز")
+        val yes = !no && t.any { it in yesWords || it in setOf("ابعت", "ابعتها", "ابعتي", "بعتها", "ايوه", "اه", "ياله", "يلا") }
+        val r = pendingRes
+        when {
+            yes && r != null -> { askMode = 0; pendingRes = null; say(r.doneSay, "تمام", r.after) }
+            no -> { askMode = 0; pendingRes = null; say("تمام يا ${userName()}، لغيتها") }
+            else -> { askTries++; if (askTries >= 2) { askMode = 0; pendingRes = null; say("لغيتها لأني ما سمعتش ردك") } else say("أبعتها ولا لأ؟") }
+        }
+    }
+
     private fun answerAsk(heard: String) {
+        if (askMode == 3) { answerConfirm(heard); return }
         val n = Ar.norm(heard)
         val t = n.split(" ")
         val dismiss = n.contains("متفكر") || n.contains("ما تفكر") || n.contains("كفايه") || n.contains("الغي")

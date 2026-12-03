@@ -16,6 +16,10 @@ import android.provider.AlarmClock
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
+import android.os.Build
+import android.os.SystemClock
+import android.telephony.SmsManager
+import android.telephony.TelephonyManager
 import java.util.Calendar
 
 /** لو رد الذكاء فيه "CMD: ..." بيرجع الأمر عشان نمرره لنظام الأوامر */
@@ -26,7 +30,12 @@ fun extractCmd(ans: String): String? {
 }
 
 /** say = اللي هيتقال بالصوت، after = حاجة تتنفذ بعد ما الكلام يخلص (زي فتح تطبيق). */
-class Res(val say: String, val after: (() -> Unit)? = null)
+class Res(val say: String, val after: (() -> Unit)? = null) {
+    /** لو true لازم نسأل المستخدم "تمام؟" قبل ما ننفذ after */
+    var confirm = false
+    /** اللي يتقال بعد التنفيذ */
+    var doneSay = "تمام"
+}
 
 object Ar {
     private val nums = mapOf(
@@ -300,6 +309,8 @@ class Commands(private val a: Context, private val nameProvider: () -> String) {
         if (n.isEmpty()) return null
         val name = nameProvider()
 
+        trySend(raw)?.let { return it }
+
         // ---------- المنبه ----------
         if (has(n, "منبه", "صحيني", "ايقظني", "فوقني")) {
             if (has(n, "الغي", "امسح", "احذف", "شيل", "طفي", "وقف", "المنبهات")) {
@@ -455,6 +466,97 @@ class Commands(private val a: Context, private val nameProvider: () -> String) {
             return Res("أقدر أظبط المنبه والتايمر، أتصل بحد، أفتح تطبيق، أدور على جوجل، أقولك الساعة والبطارية، وأشغل الكشاف.")
         }
         return null
+    }
+
+    // ===== إرسال رسالة بالصوت: "ابعت لاختي على واتساب وقول لها انا جاي" =====
+    private val sendVerbs = setOf("ابعت", "ابعتي", "ارسل", "ارسلي", "ابعث", "ابعثي")
+    private val sendSeps = setOf(
+        "وقول", "وقوله", "وقولها", "قول", "قوله", "قولها", "تقول", "تقوله", "تقولها", "وتقول", "وتقوله", "وتقولها",
+        "بتقول", "اقول", "اقوله", "اقولها", "يقول", "فيها", "وقولهم", "قولهم", "تقولهم", "وقولي"
+    )
+    private val sendNoise = setOf(
+        "رساله", "رسايل", "نصيه", "علي", "عن", "طريق", "ب", "بال", "لي", "اب", "ال", "عبر", "من", "خلال",
+        "برنامج", "تطبيق", "و", "sms", "اس", "ام"
+    )
+
+    private fun trySend(raw: String): Res? {
+        val rt = raw.trim().split(Regex("\\s+"))
+        val nt = rt.map { Ar.norm(it) }
+        val vi = nt.indexOfFirst { it in sendVerbs }
+        if (vi < 0) return null
+        val si = (vi + 1 until nt.size).firstOrNull { nt[it] in sendSeps }
+        val example = "قول مثلا: ابعت لاختي على واتساب وقول لها انا جاي"
+        if (si == null) return Res("هبعت ايه بالظبط؟ $example")
+        val msg = rt.drop(si + 1).joinToString(" ").trim()
+        if (msg.isEmpty()) return Res("أقولها ايه؟ $example")
+        val mid = nt.subList(vi + 1, si)
+        val chan = when {
+            mid.any { it.startsWith("واتس") } -> "wa"
+            mid.any { it.startsWith("ماسنجر") || it.startsWith("ميسنجر") } -> "ms"
+            mid.any { it == "sms" || it == "نصيه" } -> "sms"
+            else -> ""
+        }
+        val name = mid.filter { it !in sendNoise && !it.startsWith("واتس") && !it.startsWith("ماسنجر") && !it.startsWith("ميسنجر") }
+            .joinToString(" ")
+        if (name.isBlank()) return Res("تبعت لمين؟ $example")
+        if (chan == "ms") return Res("ماسنجر مش بيقبل إرسال لشخص بالاسم من برا التطبيق. قول: ابعت لـ $name على واتساب أو رسالة نصية وقول ...")
+        if (a.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED)
+            return Res("محتاج صلاحية جهات الاتصال عشان أعرف رقم $name. فعّلها من إعدادات التطبيق.")
+        val c = listOf(name, name.removePrefix("ل"), name.removePrefix("الي")).distinct().filter { it.isNotBlank() }
+            .firstNotNullOfOrNull { findContact(it) } ?: return Res("ما لقيتش \"$name\" في جهات الاتصال")
+        val waOk = a.packageManager.getLaunchIntentForPackage("com.whatsapp") != null ||
+            a.packageManager.getLaunchIntentForPackage("com.whatsapp.w4b") != null
+        val ch = if (chan.isNotEmpty()) chan else if (waOk) "wa" else "sms"
+        val chName = if (ch == "wa") "واتساب" else "رسالة نصية"
+        val r: Res = if (ch == "sms") {
+            if (a.checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED)
+                return Res("محتاج صلاحية الرسايل النصية. فعّلها من إعدادات التطبيق.")
+            Res("هبعت لـ ${c.first} رسالة نصية بتقول: $msg. أبعت؟") { sendSms(c.second, msg) }
+        } else {
+            if (!waOk) return Res("واتساب مش متسطّب على التليفون")
+            Res("هبعت لـ ${c.first} على واتساب: $msg. أبعت؟") { sendWhatsapp(c.second, msg) }
+        }
+        r.confirm = true
+        r.doneSay = if (ch == "wa" && !autoSendOn()) "تمام، فتحت المحادثة والرسالة جاهزة، اضغط إرسال" else "تمام، بعتّها لـ ${c.first} على $chName"
+        return r
+    }
+
+    private fun sendSms(number: String, msg: String) {
+        @Suppress("DEPRECATION")
+        val sm: SmsManager = if (Build.VERSION.SDK_INT >= 31) a.getSystemService(SmsManager::class.java) else SmsManager.getDefault()
+        sm.sendMultipartTextMessage(number, null, sm.divideMessage(msg), null, null)
+    }
+
+    private fun sendWhatsapp(number: String, msg: String) {
+        val pm = a.packageManager
+        val pkg = if (pm.getLaunchIntentForPackage("com.whatsapp") != null) "com.whatsapp" else "com.whatsapp.w4b"
+        val i = Intent(Intent.ACTION_VIEW, Uri.parse("https://api.whatsapp.com/send?phone=${waNumber(number)}&text=${Uri.encode(msg)}"))
+            .setPackage(pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (autoSendOn()) Bus.sendUntil = SystemClock.elapsedRealtime() + 25_000L
+        a.startActivity(i)
+    }
+
+    private fun waNumber(no: String): String {
+        val d = no.filter { it.isDigit() || it == '+' }
+        if (d.startsWith("+")) return d.drop(1)
+        if (d.startsWith("00")) return d.drop(2)
+        if (d.startsWith("0")) return countryCode() + d.drop(1)
+        return d
+    }
+
+    private fun countryCode(): String {
+        val tm = a.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+        val iso = ((tm?.simCountryIso ?: "").ifEmpty { tm?.networkCountryIso ?: "" }).lowercase()
+        return mapOf(
+            "eg" to "20", "sa" to "966", "ae" to "971", "kw" to "965", "qa" to "974", "bh" to "973",
+            "om" to "968", "jo" to "962", "lb" to "961", "ly" to "218", "dz" to "213", "ma" to "212",
+            "tn" to "216", "sd" to "249", "iq" to "964", "ps" to "970", "sy" to "963", "ye" to "967"
+        )[iso] ?: "20"
+    }
+
+    private fun autoSendOn(): Boolean {
+        val s = Settings.Secure.getString(a.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
+        return s.contains(a.packageName + "/")
     }
 
     // ===== اتصال =====

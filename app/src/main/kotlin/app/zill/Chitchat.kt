@@ -95,15 +95,35 @@ object Bank {
 
     fun pick(replies: String): String = replies.split("|").random()
 
-    /** لو الكلام نفس جملة معروفة تقريبا بنرد فورا */
+    /** لو كلامك فيه جملة معروفة كاملة وهي غالب كلامك بنرد فورا (مثلا: "ازيك صاحبي عامل ايه") */
     fun direct(q: String): String? {
-        val h = hits(q, 1).firstOrNull() ?: return null
-        return if (h.score >= 0.8) pick(h.reply) else null
+        val qt = toks(q)
+        if (qt.isEmpty()) return null
+        var bestScore = 0.0
+        var bestReply: String? = null
+        for ((users, replies) in data) {
+            for (u in users.split("|")) {
+                val ut = toks(u)
+                if (ut.isEmpty()) continue
+                if (qt.intersect(ut).size == ut.size) {
+                    val sc = ut.size.toDouble() / qt.size
+                    if (sc >= 0.4 && sc > bestScore) { bestScore = sc; bestReply = replies }
+                }
+            }
+        }
+        return bestReply?.let { pick(it) }
+    }
+
+    /** النموذج الصغير أحيانا بينسخ رد من الأمثلة مع إنه مش متعلق بسؤالك */
+    fun copiesUnrelated(out: String, q: String): Boolean {
+        val best = hits(q, 1).firstOrNull()?.score ?: 0.0
+        if (best >= 0.5) return false
+        return data.any { (_, rs) -> rs.split("|").any { it == out || (it.length > 12 && out.contains(it)) } }
     }
 
     /** أقرب أمثلة للأسلوب (سؤال، رد) */
     fun shots(q: String, n: Int): List<Pair<String, String>> {
-        val l = hits(q, n).filter { it.score >= 0.2 }.map { Pair(it.user, it.reply.split("|")[0]) }.toMutableList()
+        val l = hits(q, n).filter { it.score >= 0.3 }.map { Pair(it.user, it.reply.split("|")[0]) }.toMutableList()
         val defaults = listOf(
             Pair("ازيك", "الحمد لله تمام، وانت عامل ايه؟"),
             Pair("انا زهقان", "معلش يا صاحبي، حصل ايه؟ احكيلي")

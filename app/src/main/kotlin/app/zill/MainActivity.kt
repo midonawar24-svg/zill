@@ -175,7 +175,7 @@ class MainActivity : Activity() {
         refreshMode()
 
         val need = ArrayList<String>()
-        for (p in listOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE))
+        for (p in listOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE, Manifest.permission.SEND_SMS))
             if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) need.add(p)
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
@@ -284,6 +284,23 @@ class MainActivity : Activity() {
         loadChat()
     }
 
+    private fun runAfter(r: Res) {
+        try { r.after?.invoke() } catch (e: Exception) {
+            addBubble("ما قدرتش أنفذ الأمر (${e.javaClass.simpleName})", false)
+        }
+    }
+
+    private fun showConfirm(r: Res) {
+        AlertDialog.Builder(this).setMessage(r.say)
+            .setPositiveButton("ابعت") { _, _ -> addBubble(r.doneSay, false); runAfter(r) }
+            .setNegativeButton("لأ") { _, _ -> addBubble("تمام، لغيتها", false) }.show()
+    }
+
+    private fun showRes(r: Res) {
+        addBubble(r.say, false)
+        if (r.confirm) showConfirm(r) else runAfter(r)
+    }
+
     private fun sendChat() {
         val t = input.text.toString().trim()
         if (t.isEmpty()) return
@@ -291,13 +308,7 @@ class MainActivity : Activity() {
         addBubble(t, true)
         cmds.chatOff = engine.enabled()
         val res = try { cmds.runOrNull(listOf(t)) } catch (e: Exception) { Res("حصلت مشكلة: ${e.javaClass.simpleName}") }
-        if (res != null) {
-            addBubble(res.say, false)
-            try { res.after?.invoke() } catch (e: Exception) {
-                addBubble("ما قدرتش أنفذ الأمر (${e.javaClass.simpleName})", false)
-            }
-            return
-        }
+        if (res != null) { showRes(res); return }
         if (!engine.enabled()) { addBubble(cmds.run(listOf(t)).say, false); return }
         val typing = addBubble("...", false, false)
         Thread {
@@ -305,6 +316,9 @@ class MainActivity : Activity() {
             runOnUiThread {
                 val c = extractCmd(ans)
                 val r = if (c != null) cmds.runOrNull(listOf(c)) else null
+                if (r != null && r.confirm) {
+                    typing.text = r.say; persist(r.say, false); showConfirm(r); return@runOnUiThread
+                }
                 val shown = when {
                     r != null -> r.say
                     c != null -> "فهمت إنك عايز تنفذ حاجة بس ما قدرتش أنفذها"
@@ -340,7 +354,8 @@ class MainActivity : Activity() {
             "مسح المحادثة الكتابية",
             "التحديثات (${if (prefs.getBoolean("auto_update", true)) "تلقائي" else "يدوي"})",
             "مدة بقاء الميكروفون شغال (${prefs.getInt("session_sec", 60) / 60} دقيقة)",
-            "التعرف على الكلام (أوفلاين / المحرك)"
+            "التعرف على الكلام (أوفلاين / المحرك)",
+            "الإرسال التلقائي على واتساب (إمكانية الوصول)"
         )
         AlertDialog.Builder(this).setTitle("الإعدادات").setItems(items) { _, i ->
             when (i) {
@@ -359,6 +374,10 @@ class MainActivity : Activity() {
                 12 -> updatesDialog()
                 13 -> sessionDialog()
                 14 -> sttDialog()
+                15 -> {
+                    Toast.makeText(this, "افتح «ظل - إرسال الرسائل» وشغّله، عشان زر الإرسال يتضغط لوحده", Toast.LENGTH_LONG).show()
+                    go(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                }
             }
         }.show()
     }

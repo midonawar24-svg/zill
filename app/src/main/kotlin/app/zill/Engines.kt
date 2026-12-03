@@ -137,7 +137,7 @@ class LocalEngine(private val ctx: Context, private val user: () -> String) : En
                 raw.replace("<|im_end|>", "").replace("<|endoftext|>", "").replace("<|im_start|>", "")
                     .replace(Regex("[*#`_>]"), "").replace(Regex("\\s+"), " ").trim()
             )
-            if (!looksBad(c)) { out = c; break }
+            if (!looksBad(c) && !Bank.copiesUnrelated(c, text)) { out = c; break }
         }
         if (out.isEmpty()) {
             out = Bank.hits(text, 1).firstOrNull()?.takeIf { it.score >= 0.3 }?.let { Bank.pick(it.reply) }
