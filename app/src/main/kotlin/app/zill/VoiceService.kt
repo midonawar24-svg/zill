@@ -420,9 +420,14 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
         val cl = alts.map { stripWake(it) }.filter { it.isNotBlank() }
         if (cl.isEmpty()) { say("أيوه يا ${userName()}", "«$heard»"); return }
         val n = cl[0]
-        if (listOf("مع السلامه", "سلام", "باي", "كفايه", "اسكت", "خلاص").any { n == it || n.startsWith("$it ") }) {
+        val sk = cl.maxOf { stopKind(it) }
+        if (sk > 0) {
             session = false
-            say("في رعاية الله يا ${userName()}", "«$heard»") { if (sleepMode()) goSleep() }
+            if (sk == 2) {
+                say("تمام يا ${userName()}، قفلت الميكروفون. اضغط على الكورة لما تحتاجني", "«$heard»") { goSleep() }
+            } else {
+                say("حاضر يا ${userName()}، ناديني لما تحتاجني", "«$heard»") { if (sleepMode()) goSleep() }
+            }
             return
         }
         if ((n.contains("رسايل") || n.contains("رسائل") || n.contains("اشعارات")) &&
@@ -437,6 +442,25 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
         say(r.say, "«$heard»\n${r.say}")
     }
 
+    private val stopWords = setOf(
+        "ستوب", "stop", "اقف", "وقف", "وقفي", "كفايه", "كفايا", "خلاص", "اسكت", "اسكتي",
+        "سلام", "باي", "بس", "نام", "اقفل", "مع", "السلامه"
+    )
+    private val micWords = setOf("الميكروفون", "ميكروفون", "المايك", "مايك", "الاستماع", "نوم")
+    private val fillers = setOf(
+        "كده", "ده", "دلوقتي", "بقي", "يا", "لو", "سمحت", "من", "فضلك", "ممكن", "الكلام", "كلام",
+        "عشان", "الصوت", "تاني", "شويه", "لحد", "ما", "اتكلم", "تتكلم", "كلمني"
+    )
+
+    /** 0 = مش أمر وقف، 1 = وقف الكلام والجلسة، 2 = قفل الميكروفون صراحة */
+    private fun stopKind(n: String): Int {
+        val t = n.split(" ").filter { it.isNotEmpty() }
+        if (t.isEmpty() || t.size > 6 || t.none { it in stopWords }) return 0
+        val rest = t.filter { it !in stopWords && it !in fillers }
+        if (rest.any { it !in micWords }) return 0
+        return if (rest.isNotEmpty() || t.contains("نام")) 2 else 1
+    }
+
     private fun think(text: String) {
         thinking = true
         Bus.state = 2; Bus.status = "بفكر..."
@@ -447,7 +471,12 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
             val a = ans
             h.post {
                 thinking = false
-                if (a != null) say(a, "«$text»\n$a")
+                val c = if (a != null) extractCmd(a) else null
+                if (c != null) {
+                    val r = cmds.runOrNull(listOf(c))
+                    if (r != null) say(r.say, "«$text»\n${r.say}", r.after)
+                    else say("فهمت إنك عايز تنفذ حاجة بس ما قدرتش أنفذها يا ${userName()}", "«$text»\nCMD: $c")
+                } else if (a != null) say(a, "«$text»\n$a")
                 else say("مش قادر أوصل للذكاء يا ${userName()}", "خطأ: $err")
             }
         }.start()

@@ -300,9 +300,17 @@ class MainActivity : Activity() {
         Thread {
             val ans = try { engine.ask(t) } catch (e: Exception) { "مش قادر أوصل للذكاء: ${e.message ?: e.javaClass.simpleName}" }
             runOnUiThread {
-                typing.text = ans
-                persist(ans, false)
+                val c = extractCmd(ans)
+                val r = if (c != null) cmds.runOrNull(listOf(c)) else null
+                val shown = when {
+                    r != null -> r.say
+                    c != null -> "فهمت إنك عايز تنفذ حاجة بس ما قدرتش أنفذها"
+                    else -> ans
+                }
+                typing.text = shown
+                persist(shown, false)
                 scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+                try { r?.after?.invoke() } catch (e: Exception) {}
             }
         }.start()
     }
@@ -352,7 +360,8 @@ class MainActivity : Activity() {
         val modeTxt = when (mode) { "online" -> "أونلاين أولا"; "local" -> "أوفلاين أولا"; else -> "تلقائي" }
         val items = arrayOf(
             "الحالة: ${LocalLlm.status(this)}${if (Bus.dl >= 0) " — بينزل ${Bus.dl}%" else ""}",
-            "تنزيل نموذج Qwen2.5 صغير (حوالي 550 ميجا، يفضل واي فاي)",
+            "تنزيل نموذج صغير Qwen2.5 0.5B (550 ميجا، عربيه ضعيف)",
+            "تنزيل نموذج أقوى Qwen2.5 1.5B (حوالي 1.6 جيجا، واي فاي)",
             "تنزيل من رابط مخصص (.task)",
             "اختيار ملف .task من التليفون",
             "ترتيب المحركات: $modeTxt",
@@ -361,14 +370,15 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle("الذكاء الأوفلاين").setItems(items) { _, i ->
             when (i) {
                 1 -> startModelDownload(DEF_MODEL_URL)
-                2 -> customUrlDialog()
-                3 -> pickModelFile()
-                4 -> {
+                2 -> startModelDownload(BIG_MODEL_URL)
+                3 -> customUrlDialog()
+                4 -> pickModelFile()
+                5 -> {
                     val order = arrayOf("auto", "local", "online")
                     prefs.edit().putString("engine", order[(order.indexOf(mode) + 1) % 3]).apply()
                     offlineDialog()
                 }
-                5 -> { LocalLlm.delete(this); Toast.makeText(this, "اتحذف", Toast.LENGTH_SHORT).show() }
+                6 -> { LocalLlm.delete(this); Toast.makeText(this, "اتحذف", Toast.LENGTH_SHORT).show() }
             }
         }.setNegativeButton("رجوع", null).show()
     }

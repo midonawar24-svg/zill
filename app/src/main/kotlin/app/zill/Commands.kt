@@ -18,6 +18,13 @@ import android.provider.MediaStore
 import android.provider.Settings
 import java.util.Calendar
 
+/** لو رد الذكاء فيه "CMD: ..." بيرجع الأمر عشان نمرره لنظام الأوامر */
+fun extractCmd(ans: String): String? {
+    val i = ans.indexOf("CMD:", ignoreCase = true)
+    if (i < 0) return null
+    return ans.substring(i + 4).trim().ifEmpty { null }
+}
+
 /** say = اللي هيتقال بالصوت، after = حاجة تتنفذ بعد ما الكلام يخلص (زي فتح تطبيق). */
 class Res(val say: String, val after: (() -> Unit)? = null)
 

@@ -3,10 +3,14 @@ package app.zill
 import android.content.Context
 import android.content.SharedPreferences
 import com.google.mediapipe.tasks.genai.llminference.LlmInference
+import com.google.mediapipe.tasks.genai.llminference.LlmInferenceSession
 import java.io.File
 
 const val DEF_MODEL_URL =
     "https://huggingface.co/litert-community/Qwen2.5-0.5B-Instruct/resolve/main/Qwen2.5-0.5B-Instruct_multi-prefill-seq_q8_ekv1280.task"
+
+const val BIG_MODEL_URL =
+    "https://huggingface.co/litert-community/Qwen2.5-1.5B-Instruct/resolve/main/Qwen2.5-1.5B-Instruct_multi-prefill-seq_q8_ekv1280.task"
 
 /** أي "عقل" للمحادثة الطبيعية: أوفلاين (على التليفون) أو أونلاين. الواجهتين الصوتية والكتابية بيستخدموه. */
 interface Engine {
@@ -62,23 +66,39 @@ class LocalEngine(private val ctx: Context, private val user: () -> String) : En
     private fun clip(s: String, n: Int) = if (s.length <= n) s else s.take(n)
 
     private fun prompt(text: String): String {
-        val sys = "أنت ظل، مساعد صوتي بيتكلم مع ${user()} بالعربي المصري. رد بجملة أو اتنين قصيرين من غير رموز ولا قوائم. " +
-            "لو مش عارف قول مش عارف."
+        val sys = "أنت ظل، مساعد صوتي مصري ودود بيكلم ${user()}. اتكلم بالعامية المصرية البسيطة بس، " +
+            "ممنوع الفصحى وممنوع أي لغة تانية. جاوب على اللي اتسأل بالظبط في جملة أو اتنين قصار. " +
+            "لو مش فاهم اسأل سؤال قصير. متألفش معلومات."
+        val shots = listOf(
+            Pair("user", "ازيك"), Pair("assistant", "الحمد لله تمام، وانت عامل ايه؟"),
+            Pair("user", "انا زهقان"), Pair("assistant", "معلش يا صاحبي، تحب نحكي شوية ولا أقترح عليك حاجة تفرق معاك؟")
+        )
         val q = clip(text, 300)
         val h = ArrayList(hist.takeLast(4))
         while (true) {
             val sb = StringBuilder("<|im_start|>system\n$sys<|im_end|>\n")
+            for ((r, t) in shots) sb.append("<|im_start|>$r\n$t<|im_end|>\n")
             for ((r, t) in h) sb.append("<|im_start|>$r\n${clip(t, 200)}<|im_end|>\n")
             sb.append("<|im_start|>user\n$q<|im_end|>\n<|im_start|>assistant\n")
-            if (sb.length <= 1300 || h.isEmpty()) return sb.toString()
+            if (sb.length <= 1500 || h.isEmpty()) return sb.toString()
             h.removeAt(0)
         }
     }
 
     override fun ask(text: String): String {
         val p = prompt(text)
-        val raw = synchronized(LocalLlm) { LocalLlm.get(ctx).generateResponse(p) }
-        val out = raw.replace("<|im_end|>", "").replace("<|endoftext|>", "")
+        val raw = synchronized(LocalLlm) {
+            val so = LlmInferenceSession.LlmInferenceSessionOptions.builder()
+                .setTopK(20).setTemperature(0.3f).build()
+            val sess = LlmInferenceSession.createFromOptions(LocalLlm.get(ctx), so)
+            try {
+                sess.addQueryChunk(p)
+                sess.generateResponse()
+            } finally {
+                try { sess.close() } catch (e: Throwable) {}
+            }
+        }
+        val out = raw.replace("<|im_end|>", "").replace("<|endoftext|>", "").replace("<|im_start|>", "")
             .replace(Regex("[*#`_>]"), "").replace(Regex("\\s+"), " ").trim()
         if (out.isEmpty()) throw RuntimeException("النموذج رجّع رد فاضي")
         hist.add(Pair("user", text))
@@ -89,14 +109,16 @@ class LocalEngine(private val ctx: Context, private val user: () -> String) : En
 }
 
 /**
- * بيختار المحرك: "auto" = أوفلاين لو مركّب وإلا أونلاين، "local" = أوفلاين أولا، "online" = أونلاين أولا.
+ * بيختار المحرك: "auto" = أونلاين لو المفتاح موجود (أدق) وإلا أوفلاين، "local" = أوفلاين أولا، "online" = أونلاين أولا.
  * ولو الأول فشل بيجرّب التاني.
  */
 class Router(private val local: Engine, private val online: Engine, private val mode: () -> String) : Engine {
     override fun enabled(): Boolean = local.enabled() || online.enabled()
 
     override fun ask(text: String): String {
-        val order = if (mode() == "online") listOf(online, local) else listOf(local, online)
+        val m = mode()
+        val onlineFirst = m == "online" || (m == "auto" && online.enabled())
+        val order = if (onlineFirst) listOf(online, local) else listOf(local, online)
         var last: Throwable? = null
         for (e in order) {
             if (!e.enabled()) continue
