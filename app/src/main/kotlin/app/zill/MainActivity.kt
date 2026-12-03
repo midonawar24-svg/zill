@@ -554,6 +554,19 @@ class MainActivity : Activity() {
         }.show()
     }
 
+    private fun exitReasons(): String {
+        if (Build.VERSION.SDK_INT < 30) return "(مش متاح على أندرويد أقل من 11)"
+        val names = mapOf(1 to "خروج", 2 to "اتقفل بإشارة", 3 to "رام قليلة", 4 to "كراش", 5 to "كراش native",
+            6 to "ANR", 7 to "فشل تشغيل", 9 to "استهلاك زيادة", 10 to "المستخدم", 11 to "المستخدم أوقفه", 13 to "تاني")
+        return try {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+            val l = am.getHistoricalProcessExitReasons(packageName, 0, 5)
+            if (l.isEmpty()) "مفيش" else l.joinToString("\n") {
+                "${it.processName}: ${names[it.reason] ?: it.reason}${if (!it.description.isNullOrEmpty()) " (" + it.description + ")" else ""}"
+            }
+        } catch (e: Exception) { "مش قادر أقرأها" }
+    }
+
     private fun diag() {
         val pm = packageManager
         val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
@@ -581,7 +594,8 @@ class MainActivity : Activity() {
             "قراءة الإشعارات: $nl\n" +
             "الظهور فوق التطبيقات: $ov\n" +
             "استثناء البطارية: $bat\n" +
-            "آخر خطأ ميكروفون: ${Bus.lastErr}"
+            "آخر خطأ ميكروفون: ${Bus.lastErr}\n" +
+            "آخر مرات التطبيق وقف:\n${exitReasons()}"
         AlertDialog.Builder(this).setTitle("تشخيص").setMessage(msg).setPositiveButton("تمام", null).show()
     }
 
