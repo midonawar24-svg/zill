@@ -289,11 +289,12 @@ class MainActivity : Activity() {
     private fun refreshLearn() {
         val cfg = Engines.cfgOf(prefs)
         learnStats.text = Know.of(this).stats() + "\n" +
-            (if (cfg.second.isBlank()) "⚠ المعلم محتاج مفتاح API أونلاين (⚙ ثم الذكاء أونلاين)" else "المعلم: ${cfg.third}")
+            (if (cfg.second.isNotBlank()) "المعلم: ${cfg.third}" else if (GemBridge.installed(this) || GemBridge.installed(this, GemBridge.CHATGPT)) "المعلم: جيميناي وشات جي بي تي (من غير مفتاح)" else "⚠ لا جيميناي ولا شات جي بي تي متسطّبين")
     }
 
     private fun logLine(s: String) {
         learnLog.append(s + "\n\n")
+        if (learnLog.text.length > 20000) learnLog.text = learnLog.text.toString().takeLast(12000)
         learnScroll.post { learnScroll.fullScroll(View.FOCUS_DOWN) }
     }
 
@@ -304,9 +305,10 @@ class MainActivity : Activity() {
         val np = Council.providers(this).size
         val busy = Learner.running || CmdGen.running || CloudTrainer.running
         val opts = ArrayList<Pair<String, () -> Unit>>()
-        fun needKey(f: () -> Unit) = { if (np == 0) Toast.makeText(this, "حط مفتاح ذكاء الأول من ⚙ ثم الذكاء", Toast.LENGTH_LONG).show() else f() }
+        fun needKey(f: () -> Unit) = { if (np == 0) startViaApp() else f() }
         if (busy) opts.add("⏹ إيقاف اللي شغال في الخلفية" to { LearnService.stop(this); logLine("⏹ بوقف...") })
         else {
+            opts.add("♾ وسيط جيميناي ⇄ شات جي بي تي: تعلّم مستمر (من غير مفاتيح)" to { startViaApp() })
             opts.add("✦ تلقائي بالكامل: يتعلّم ← يولّد أوامر ← يدرّب نفسه ← يركّب النموذج" to needKey {
                 CloudTrainer.ready(this)?.let { m -> Toast.makeText(this, m, Toast.LENGTH_LONG).show(); trainDialog(); return@needKey }
                 LearnService.start(this, 1500, "auto"); logLine("▶ بدأ الوضع التلقائي في الخلفية (هياخد ساعات). تقدر تقفل الشاشة"); h.post(learnPoll)
@@ -361,13 +363,33 @@ class MainActivity : Activity() {
     }
 
     private fun startViaApp() {
-        if (!GemBridge.installed(this)) { Toast.makeText(this, "تطبيق جيميناي مش متسطّب", Toast.LENGTH_LONG).show(); return }
+        if (!GemBridge.installed(this) && !GemBridge.installed(this, GemBridge.CHATGPT)) { Toast.makeText(this, "لازم جيميناي أو شات جي بي تي يكونوا متسطّبين", Toast.LENGTH_LONG).show(); return }
         if (!GemBridge.serviceOn(this)) {
             Toast.makeText(this, "فعّل «ظل - إرسال الرسائل» من إمكانية الوصول الأول", Toast.LENGTH_LONG).show()
             go(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             return
         }
-        askCount { n -> startLearnApp(n) }
+        startLearnAuto()
+    }
+
+    /** تعلّم مستمر لوحده من غير عدد محدد، والشاشة بتفضل منوّرة لحد ما توقفه */
+    private fun startLearnAuto() {
+        learning = true; learnStop = false
+        learnBtn.text = "إيقاف الجلسة"
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        logLine("▶ الوسيط شغّال: بيسأل جيميناي وشات جي بي تي ويتعلّم منهم، ولو واحد خلصت فترته المجانية يكمّل مع التاني. الشاشة هتفضل منوّرة والتليفون يفضل شاحن. اضغط «إيقاف الجلسة» لما تحب")
+        Thread {
+            val st = try {
+                Teacher.sessionAppAuto(this, { q -> mind.probe(q) }, { l -> runOnUiThread { logLine(l) } }, { learnStop })
+            } catch (e: Exception) { runOnUiThread { logLine("⚠ ${e.message}") }; null }
+            learning = false
+            runOnUiThread {
+                window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                learnBtn.text = "ابدأ جلسة تعلّم"
+                if (st != null) logLine("✅ وقفت: سأل ${st.asked}، اتعلّم ${st.taught}، فشل ${st.failed}")
+                refreshLearn()
+            }
+        }.start()
     }
 
     private fun startLearnApp(n: Int) {

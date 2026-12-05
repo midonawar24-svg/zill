@@ -22,6 +22,22 @@ object GemBridge {
     /** جيميناي ممكن يفتح من تطبيقه أو من تطبيق جوجل (حسب الموبايل) */
     val PKGS = setOf("com.google.android.apps.bard", "com.google.android.googlequicksearchbox")
 
+    /** التطبيق اللي بنكلّمه: جيميناي أو شات جي بي تي */
+    class Tgt(val name: String, val launchPkg: String, val pkgs: Set<String>)
+    val GEMINI = Tgt("جيميناي", PKG, PKGS)
+    val CHATGPT = Tgt("شات جي بي تي", "com.openai.chatgpt", setOf("com.openai.chatgpt"))
+    @Volatile var cur: Tgt = GEMINI
+    @Volatile private var limited = false
+
+    /** التطبيق قال إن الفترة المجانية خلصت */
+    class LimitReached(msg: String) : RuntimeException(msg)
+    private val limitWords = listOf(
+        "reached your limit", "reached the limit", "hit your limit", "usage limit", "limit reached",
+        "حد الاستخدام", "وصلت للحد", "وصلت إلى الحد", "وصلت الى الحد"
+    )
+    private val uiWords = setOf("copy", "share", "like", "dislike", "regenerate", "read aloud", "good response", "bad response",
+        "نسخ", "مشاركة", "chatgpt", "gemini", "جيميناي")
+
     /** بيتحط من AutoSend لما الخدمة تشتغل */
     @Volatile var svc: AccessibilityService? = null
     /** MainActivity بتحدّثه: هل ظل شغال في وضع الشاشة المقسومة؟ */
@@ -42,7 +58,8 @@ object GemBridge {
     @Volatile private var lastSig = ""
     private val askLock = Any()
 
-    fun installed(ctx: Context): Boolean = ctx.packageManager.getLaunchIntentForPackage(PKG) != null
+    fun installed(ctx: Context): Boolean = installed(ctx, GEMINI)
+    fun installed(ctx: Context, t: Tgt): Boolean = ctx.packageManager.getLaunchIntentForPackage(t.launchPkg) != null
 
     fun serviceOn(ctx: Context): Boolean {
         val s = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
@@ -50,10 +67,11 @@ object GemBridge {
     }
 
     /** بيتنادى من thread خلفي. بيرجّع رد جيميناي أو بيرمي استثناء بسبب الفشل */
-    fun ask(ctx: Context, q: String): String = synchronized(askLock) {
+    fun ask(ctx: Context, q: String, t: Tgt = GEMINI): String = synchronized(askLock) {
         val app = ctx.applicationContext
-        val launch = app.packageManager.getLaunchIntentForPackage(PKG) ?: throw RuntimeException("تطبيق جيميناي مش متسطّب")
+        val launch = app.packageManager.getLaunchIntentForPackage(t.launchPkg) ?: throw RuntimeException("${t.name} مش متسطّب")
         val l = CountDownLatch(1)
+        cur = t; limited = false
         latch = l; question = q; answer = null; state = 1; dump = ""; lastSig = ""; baseline = emptySet()
         startedAt = SystemClock.elapsedRealtime(); sentAt = 0L; lastChange = 0L
         active = true
@@ -68,12 +86,13 @@ object GemBridge {
             app.startActivity(launch.addFlags(flags))
             val ok = l.await(110, TimeUnit.SECONDS)
             val a = answer
+            if (limited) throw LimitReached("${t.name}: الفترة المجانية خلصت (وصلت للحد)")
             if (!ok || a.isNullOrBlank()) {
                 throw RuntimeException(
                     when (state) {
-                        1 -> "ما لقيتش خانة الكتابة في جيميناي (ممكن يكون طالب تسجيل دخول أو شاشة تانية)"
-                        2 -> "ما لقيتش زر الإرسال في جيميناي"
-                        3 -> "جيميناي ما خلّصش رد في الوقت"
+                        1 -> "ما لقيتش خانة الكتابة في ${t.name} (ممكن يكون طالب تسجيل دخول أو شاشة تانية)"
+                        2 -> "ما لقيتش زر الإرسال في ${t.name}"
+                        3 -> "${t.name} ما خلّصش رد في الوقت"
                         else -> "مفيش رد"
                     }
                 )
@@ -95,6 +114,10 @@ object GemBridge {
         val now = SystemClock.elapsedRealtime()
         if (state == 1 && now - startedAt > 30_000) { latch?.countDown(); return }
         val root = gemRoot(svc) ?: return
+        if (state in 1..3 && !limited) {
+            val all = texts(root).joinToString(" ").lowercase()
+            if (limitWords.any { all.contains(it) }) { limited = true; latch?.countDown(); return }
+        }
         when (state) {
             1 -> {
                 val et = findEditable(root)
@@ -151,7 +174,7 @@ object GemBridge {
                 val r = w.root ?: continue
                 val pk = r.packageName?.toString() ?: ""
                 seen.append(pk).append(" ")
-                if (found == null && pk in PKGS) found = r
+                if (found == null && pk in cur.pkgs) found = r
             }
         } catch (e: Exception) {}
         if (found == null) {
@@ -159,7 +182,7 @@ object GemBridge {
             if (r != null) {
                 val pk = r.packageName?.toString() ?: ""
                 seen.append("(active:").append(pk).append(")")
-                if (pk in PKGS) found = r
+                if (pk in cur.pkgs) found = r
             }
         }
         seenPkgs = seen.toString().trim()
@@ -171,7 +194,7 @@ object GemBridge {
         walk(root, 0) {
             if (r == null) {
                 val l = label(it)
-                if (l.contains("ask gemini") || l.contains("type a prompt") || l.contains("enter a prompt") ||
+                if (l.contains("ask gemini") || l.contains("ask anything") || l.contains("message chatgpt") || l.contains("type a prompt") || l.contains("enter a prompt") ||
                     l.contains("اسأل") || l.contains("اكتب") || l.contains("keyboard") || l.contains("type")) r = it
             }
         }
@@ -224,7 +247,7 @@ object GemBridge {
 
     private fun newTexts(root: AccessibilityNodeInfo): List<String> {
         val qh = question.take(25)
-        return texts(root).filter { it !in baseline && it.length >= 2 && !it.contains(qh) && !question.startsWith(it.take(30)) }.distinct()
+        return texts(root).filter { it !in baseline && it.length >= 2 && !it.contains(qh) && !question.startsWith(it.take(30)) && it.lowercase() !in uiWords }.distinct()
     }
 
     private fun describe(root: AccessibilityNodeInfo): String {

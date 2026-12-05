@@ -219,4 +219,151 @@ object Teacher {
         k.saveSession(prefs, st)
         return st
     }
+
+    // ===== تعلّم مستمر من غير مفاتيح: الأسئلة من اقتراحات بحث جوجل، والإجابات من تطبيق جيميناي =====
+    private val starters = listOf("ازاي", "ليه", "يعني ايه", "ايه هو", "ايه الفرق بين", "طريقة", "افضل", "هل", "امتى", "فين", "ايه اسباب", "نصايح")
+    private val baseWords = mutableListOf(
+        "اكل", "طبخ", "كورة", "شغل", "مذاكرة", "فلوس", "نوم", "صحة", "سفر", "موبايل", "افلام", "طقس", "رياضة", "قهوة",
+        "صحاب", "عيلة", "توتر", "وقت", "تنظيم", "تاريخ", "علوم", "فضاء", "حيوانات", "سيارات", "برمجة", "لغات", "صحة نفسية",
+        "تغذية", "فيتامينات", "مصر", "القاهرة", "رمضان", "حج", "زواج", "بيت", "ديكور", "نباتات", "تصوير", "موسيقى", "كتب"
+    )
+
+    /** اقتراحات الإكمال التلقائي في جوجل (من غير مفتاح) */
+    private fun suggest(q: String): List<String> {
+        val c = URL("https://suggestqueries.google.com/complete/search?client=firefox&hl=ar&q=" +
+            java.net.URLEncoder.encode(q, "UTF-8")).openConnection() as HttpURLConnection
+        c.connectTimeout = 8000; c.readTimeout = 8000
+        c.setRequestProperty("User-Agent", "Mozilla/5.0")
+        try {
+            val t = c.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            val arr = JSONArray(t).getJSONArray(1)
+            return (0 until arr.length()).map { arr.getString(it).trim() }
+        } finally { c.disconnect() }
+    }
+
+    /**
+     * الوسيط: ظل بيكلّم جيميناي وشات جي بي تي (اللي متسطّبين) بالتبادل ويتعلّم من الاتنين.
+     * مرة يطلب من واحد منهم يألّف أسئلة ويبعتها للتاني يجاوب عليها، ومرة الأسئلة من اقتراحات جوجل.
+     * لو واحد منهم قال إن الفترة المجانية خلصت بيتقفل 4 ساعات ويكمّل مع التاني، ولو الاتنين وقفوا بيستنى ويرجع لوحده.
+     */
+    fun sessionAppAuto(
+        ctx: Context, probe: (String) -> String?, log: (String) -> Unit, stop: () -> Boolean
+    ): Stats {
+        val k = Know.of(ctx)
+        val prefs = ctx.getSharedPreferences("zill", Context.MODE_PRIVATE)
+        val st = Stats()
+        val rnd = java.util.Random()
+        val asked = HashSet<String>()
+        class Q(val q: String, val gen: Int) { var tries = 0 }
+        val pool = ArrayDeque<Q>()
+        val engines = listOf(GemBridge.GEMINI, GemBridge.CHATGPT).filter { GemBridge.installed(ctx, it) }
+        if (engines.isEmpty()) { log("⚠ لا جيميناي ولا شات جي بي تي متسطّبين"); return st }
+        val blocked = LongArray(engines.size)
+        val lastUsed = LongArray(engines.size)
+        val failsE = IntArray(engines.size)
+        var refills = 0
+        var idle = 0
+        fun now() = System.currentTimeMillis()
+        fun fmt(s: String) = s.replace("يا {n}", "يا صاحبي").replace("{n}", "صاحبي")
+        fun nap(ms: Long) { var t = 0L; while (t < ms && !stop()) { Thread.sleep(1000); t += 1000 } }
+        fun pick(avoid: Int): Int {
+            val ok = engines.indices.filter { blocked[it] <= now() }
+            if (ok.isEmpty()) return -1
+            val pref = ok.filter { it != avoid }.ifEmpty { ok }
+            return pref.minByOrNull { lastUsed[it] } ?: -1
+        }
+        fun enq(q: String, gen: Int, minLen: Int = 8, check: Boolean = true): Boolean {
+            if (q.length !in minLen..120 || q in asked) return false
+            if (check && probe(q) != null) return false
+            asked.add(q); pool.add(Q(q, gen)); return true
+        }
+        /** بيكلّم تطبيق واحد. null لو فشل أو خلصت فترته */
+        fun callEngine(e: Int, prompt: String): String? {
+            lastUsed[e] = now()
+            try {
+                val a = GemBridge.ask(ctx, prompt, engines[e])
+                failsE[e] = 0
+                return a
+            } catch (x: GemBridge.LimitReached) {
+                blocked[e] = now() + 4 * 3600_000L
+                val rest = engines.indices.filter { it != e && blocked[it] <= now() }.joinToString(" و ") { engines[it].name }
+                log("⏳ ${x.message}. " + (if (rest.isNotEmpty()) "هكمّل مع $rest" else "مفيش حد تاني شغال، هستنى وأرجع لوحدي"))
+            } catch (x: Exception) {
+                st.failed++; failsE[e]++
+                log("⚠ ${engines[e].name}: ${x.message}")
+                val d = GemBridge.dump
+                if (failsE[e] == 1 && d.isNotBlank()) log("🔍 اللي شفته في الشاشة (ابعتهولي لو محتاج تعديل):\n$d")
+                if (failsE[e] >= 3) { blocked[e] = now() + 10 * 60_000L; failsE[e] = 0; log("⏸ ${engines[e].name}: هسيبه 10 دقايق") }
+            }
+            return null
+        }
+        /** اقتراحات جوجل (من غير مفتاح) */
+        fun fromGoogle() {
+            var tries = 0
+            while (pool.size < 8 && tries < 4 && !stop()) {
+                tries++
+                val seed = starters[rnd.nextInt(starters.size)] + " " + baseWords[rnd.nextInt(baseWords.size)]
+                try {
+                    for (sug in suggest(seed)) {
+                        if (enq(sug, -1)) {
+                            val w = sug.substringAfterLast(' ')
+                            if (w.length >= 3 && w !in baseWords && baseWords.size < 600) baseWords.add(w)
+                        }
+                    }
+                } catch (e: Exception) { log("⚠ جوجل ما ردش (${e.message})"); break }
+            }
+        }
+        /** أحد التطبيقين يألّف أسئلة، والتاني هو اللي هيجاوب عليها */
+        fun fromEngine() {
+            val e = pick(-1)
+            if (e < 0) return
+            val topic = baseWords[rnd.nextInt(baseWords.size)]
+            log("📝 بطلب من ${engines[e].name} أسئلة عن «$topic»")
+            val raw = callEngine(e,
+                "اكتب 8 أسئلة قصيرة ومختلفة بالعامية المصرية عن موضوع «$topic» زي ما صاحب بيسأل صاحبه، كل سؤال ينتهي بعلامة استفهام، من غير ترقيم أو شرح.") ?: return
+            var n = 0
+            for (part in raw.split(Regex("(?<=[؟?])"))) {
+                val q = part.replace(Regex("^[\\d٠-٩.\\-)•*\\s]+"), "").trim()
+                if (q.endsWith("؟") || q.endsWith("?")) if (enq(q, e)) n++
+            }
+            log("✔ ${engines[e].name} ألّف $n سؤال جديد")
+        }
+        fun refill() {
+            refills++
+            for (g in k.openGaps(10)) enq(g.first, -1, 2, false)
+            if (refills % 2 == 0 && engines.size > 1) fromEngine()
+            if (pool.size < 4) fromGoogle()
+            if (pool.isEmpty()) for (q in seeds.shuffled()) { if (enq(q, -1)) if (pool.size >= 8) break }
+        }
+
+        log("♾ الوسيط شغّال مع: " + engines.joinToString(" و ") { it.name } + ". هفضل شغال لحد ما توقفني")
+        while (!stop()) {
+            if (pool.size < 3) refill()
+            if (pool.isEmpty()) { log("مفيش أسئلة جديدة دلوقتي، هحاول تاني بعد نص دقيقة"); nap(30_000); continue }
+            val item = pool.removeFirst()
+            val e = pick(item.gen)
+            if (e < 0) {
+                val wait = (blocked.minOrNull() ?: 0L) - now()
+                if (idle++ % 10 == 0) log("⏳ كل التطبيقات واقفة دلوقتي. هفضل أجرب كل دقيقة، فاضل تقريبا ${maxOf(1L, wait / 60000 + 1)} دقيقة")
+                pool.addFirst(item); nap(60_000); continue
+            }
+            idle = 0
+            st.asked++
+            log("❓ [${engines[e].name}] ${item.q}")
+            val a = callEngine(e,
+                "رد بالعامية المصرية بجملة أو اتنين قصار من غير رموز أو قوائم، كأنك صاحب بيكلم صاحبه. السؤال: ${item.q}")
+            val ans = if (a == null) "" else clean(a)
+            if (ans.length < 3) {
+                item.tries++
+                if (item.tries < 3) pool.addFirst(item)
+            } else {
+                k.addLearned(item.q, ans, if (engines[e] === GemBridge.CHATGPT) "chatgpt-app" else "gemini-app")
+                st.taught++
+                log("🎓 ${engines[e].name}: ${fmt(ans)}")
+            }
+            nap(2000)
+        }
+        k.saveSession(prefs, st)
+        return st
+    }
 }

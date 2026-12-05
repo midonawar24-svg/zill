@@ -5,5 +5,5 @@
     android:accessibilityFlags="flagReportViewIds|flagIncludeNotImportantViews|flagRetrieveInteractiveWindows"
     android:canRetrieveWindowContent="true"
     android:notificationTimeout="150"
-    android:packageNames="com.whatsapp,com.whatsapp.w4b,com.google.android.apps.bard,com.google.android.googlequicksearchbox"
+    android:packageNames="com.whatsapp,com.whatsapp.w4b,com.google.android.apps.bard,com.google.android.googlequicksearchbox,com.openai.chatgpt"
     android:description="@string/auto_send_desc" />
