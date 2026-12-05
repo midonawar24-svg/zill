@@ -85,7 +85,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
     private val wdR: Runnable = Runnable { watchdog(); h.postDelayed(wdR, 10_000L) }
     private val updR: Runnable = Runnable { checkUpdate(false); h.postDelayed(updR, 6 * 3600_000L) }
     private val idleR = Runnable { onIdleTick() }
-    private val brain: Engine = Engines.create(this, { Engines.cfgOf(prefs) }, { userName() }, { prefs.getString("engine", "auto") ?: "auto" })
+    private val brain: Engine by lazy { Engines.create(this, { Engines.cfgOf(prefs) }, { userName() }, { prefs.getString("engine", "auto") ?: "auto" }) }
     private var after: (() -> Unit)? = null
     private val langs = listOf("ar-EG", "ar")
     private fun sessionMs(): Long = prefs.getInt("session_sec", 60) * 1000L
