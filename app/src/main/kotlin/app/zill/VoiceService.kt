@@ -342,7 +342,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
         tts.setSpeechRate(prefs.getFloat("rate", 1.0f))
         Bus.state = 3
         tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "u")
-        lastHeard?.let { u -> Know.of(this).turn(u, t); lastHeard = null }
+        if (lastHeard.isNotEmpty()) { val u = lastHeard; lastHeard = ""; Know.of(this).turn(u, t) }
     }
 
     private fun spoke() {
