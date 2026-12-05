@@ -69,7 +69,6 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
     private var curVoice: String? = null
     private var lastHeard = ""
     private val mind by lazy { Mind(this) { userName() } }
-    private var lastHeard: String? = null
     private var errCount = 0
     private var thinking = false
     private var sleeping = false
