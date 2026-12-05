@@ -69,6 +69,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
     private var curVoice: String? = null
     private var lastHeard = ""
     private val mind by lazy { Mind(this) { userName() } }
+    private var lastHeard: String? = null
     private var errCount = 0
     private var thinking = false
     private var sleeping = false
@@ -342,7 +343,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
         tts.setSpeechRate(prefs.getFloat("rate", 1.0f))
         Bus.state = 3
         tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "u")
-        if (lastHeard.isNotEmpty()) { val u = lastHeard; lastHeard = ""; Know.of(this).turn(u, t) }
+        lastHeard?.let { u -> Know.of(this).turn(u, t); lastHeard = null }
     }
 
     private fun spoke() {
