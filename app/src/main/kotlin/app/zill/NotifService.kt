@@ -23,6 +23,7 @@ class NotifService : NotificationListenerService() {
         val app = try {
             packageManager.getApplicationLabel(packageManager.getApplicationInfo(sbn.packageName, 0)).toString()
         } catch (x: Exception) { sbn.packageName.substringAfterLast('.') }
-        Bus.service?.onIncoming(Msg(title, text.take(300), app))
+        val act = n.actions?.firstOrNull { x -> x.remoteInputs?.isNotEmpty() == true }
+        Bus.service?.onIncoming(Msg(title, text.take(300), app, act))
     }
 }

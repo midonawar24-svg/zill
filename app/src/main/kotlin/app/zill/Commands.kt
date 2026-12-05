@@ -35,6 +35,11 @@ class Res(val say: String, val after: (() -> Unit)? = null) {
     var confirm = false
     /** اللي يتقال بعد التنفيذ */
     var doneSay = "تمام"
+    /** لو موجودة: ده سؤال مفتوح، والرد الجاي من المستخدم بيروح للـ lambda دي */
+    var followUp: ((String) -> Res?)? = null
+    /** لتعديل الرسالة قبل الإرسال: بيبني نفس النتيجة برسالة جديدة */
+    var rebuild: ((String) -> Res?)? = null
+    var body = ""
 }
 
 object Ar {
@@ -289,6 +294,10 @@ class Commands(private val a: Context, private val nameProvider: () -> String) {
         "twitter" to listOf("com.twitter.android")
     )
 
+    private val extras by lazy { ExtraCommands(a, this) }
+    fun callByName(n: String): Res = call(n)
+    fun sendFlow(name: String, chan: String, msg: String): Res? = finishSend(name, chan, msg)
+
     fun run(alts: List<String>): Res = runOrNull(alts)
         ?: Res("ما فهمتش الأمر ده يا ${nameProvider()}. جرب تقول مثلا: اظبط المنبه الساعة سبعة ونص، أو افتح واتساب، أو اتصل بماما.")
 
@@ -309,6 +318,7 @@ class Commands(private val a: Context, private val nameProvider: () -> String) {
         if (n.isEmpty()) return null
         val name = nameProvider()
 
+        extras.tryRun(raw, n)?.let { return it }
         trySend(raw)?.let { return it }
 
         // ---------- المنبه ----------
@@ -479,44 +489,143 @@ class Commands(private val a: Context, private val nameProvider: () -> String) {
         "برنامج", "تطبيق", "و", "sms", "اس", "ام"
     )
 
+    private val sendPron = setOf("لها", "ليها", "له", "ليه", "لهم", "ليهم", "لي")
+    private val chanTail = setOf("اب", "اس", "ام")
+
+    private fun chanOf(t: String): String {
+        val x = t.removePrefix("ال")
+        return when {
+            x.startsWith("واتس") || x.startsWith("وتس") -> "wa"
+            x.startsWith("ماسنجر") || x.startsWith("ميسنجر") || x.startsWith("مسنجر") -> "ms"
+            x == "sms" || x == "نصيه" || x == "نصي" -> "sms"
+            else -> ""
+        }
+    }
+
+    private fun aliasKey(s: String) = Ar.norm(s).removePrefix("ل").removePrefix("ال")
+
+    private fun aliasOf(nn: String): String? {
+        val raw = a.getSharedPreferences("zill", Context.MODE_PRIVATE).getString("contact_alias", "") ?: ""
+        val k = aliasKey(nn)
+        for (e in raw.split("\u0002")) {
+            val kv = e.split("\u0001")
+            if (kv.size == 2 && kv[0] == k) return kv[1]
+        }
+        return null
+    }
+
+    private fun saveAlias(name: String, contact: String) {
+        val p = a.getSharedPreferences("zill", Context.MODE_PRIVATE)
+        val k = aliasKey(name)
+        val keep = (p.getString("contact_alias", "") ?: "").split("\u0002").filter { it.isNotBlank() && !it.startsWith(k + "\u0001") }
+        p.edit().putString("contact_alias", (keep + (k + "\u0001" + contact)).joinToString("\u0002")).apply()
+    }
+
+    private fun resolveContact(nn: String): Pair<String, String>? {
+        aliasOf(nn)?.let { al -> findContact(al)?.let { return it } }
+        return listOf(nn, nn.removePrefix("ل"), nn.removePrefix("الي")).distinct().filter { it.isNotBlank() }
+            .firstNotNullOfOrNull { findContact(it) }
+    }
+
     private fun trySend(raw: String): Res? {
-        val rt = raw.trim().split(Regex("\\s+"))
+        val rt = raw.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
         val nt = rt.map { Ar.norm(it) }
         val vi = nt.indexOfFirst { it in sendVerbs }
         if (vi < 0) return null
-        val si = (vi + 1 until nt.size).firstOrNull { nt[it] in sendSeps }
-        val example = "قول مثلا: ابعت لاختي على واتساب وقول لها انا جاي"
-        if (si == null) return Res("هبعت ايه بالظبط؟ $example")
-        val msg = rt.drop(si + 1).joinToString(" ").trim()
-        if (msg.isEmpty()) return Res("أقولها ايه؟ $example")
-        val mid = nt.subList(vi + 1, si)
-        val chan = when {
-            mid.any { it.startsWith("واتس") } -> "wa"
-            mid.any { it.startsWith("ماسنجر") || it.startsWith("ميسنجر") } -> "ms"
-            mid.any { it == "sms" || it == "نصيه" } -> "sms"
-            else -> ""
+        var s = vi + 1
+        while (s < nt.size && nt[s] in setOf("رساله", "رسايل", "نصيه")) s++
+        var chan = if (nt.subList(vi + 1, s).contains("نصيه")) "sms" else ""
+        val si = (s until nt.size).firstOrNull { nt[it] in sendSeps }
+        val ci = (s until nt.size).firstOrNull { chanOf(nt[it]).isNotEmpty() }
+        val nameEnd: Int
+        var msgStart: Int
+        if (ci != null && (si == null || ci < si)) {
+            chan = chanOf(nt[ci])
+            var e = ci
+            while (e > s && nt[e - 1] in sendNoise) e--
+            nameEnd = e
+            msgStart = ci + 1
+            while (msgStart < nt.size && nt[msgStart] in chanTail) msgStart++
+        } else if (si != null) {
+            nameEnd = si
+            msgStart = si + 1
+        } else {
+            var found = -1
+            if (a.checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) {
+                for (k in 1..minOf(3, nt.size - s)) {
+                    if (resolveContact(Ar.norm(rt.subList(s, s + k).joinToString(" "))) != null) { found = s + k; break }
+                }
+            }
+            nameEnd = if (found > 0) found else minOf(s + 1, nt.size)
+            msgStart = nameEnd
         }
-        val name = mid.filter { it !in sendNoise && !it.startsWith("واتس") && !it.startsWith("ماسنجر") && !it.startsWith("ميسنجر") }
-            .joinToString(" ")
-        if (name.isBlank()) return Res("تبعت لمين؟ $example")
-        if (chan == "ms") return Res("ماسنجر مش بيقبل إرسال لشخص بالاسم من برا التطبيق. قول: ابعت لـ $name على واتساب أو رسالة نصية وقول ...")
+        val name = (s until nameEnd).filter { nt[it] !in sendNoise && chanOf(nt[it]).isEmpty() }
+            .joinToString(" ") { rt[it] }
+        val mt = rt.drop(msgStart)
+        val mn = nt.drop(msgStart)
+        var j = 0
+        while (j < mn.size && (mn[j] in sendSeps || mn[j] in sendPron)) j++
+        var e = mn.size
+        if (e > j && chanOf(mn[e - 1]).isNotEmpty()) {
+            chan = chanOf(mn[e - 1]); e--
+            while (e > j && (mn[e - 1] in sendNoise || mn[e - 1] in chanTail)) e--
+        }
+        val msg = if (j < e) mt.subList(j, e).joinToString(" ").trim() else ""
+        return finishSend(name, chan, msg)
+    }
+
+    private fun finishSend(name0: String, chan: String, msg: String): Res? {
+        val name = name0.trim()
+        if (name.isBlank()) {
+            val r = Res("تبعت لمين؟")
+            r.followUp = { n -> finishSend(n, chan, msg) }
+            return r
+        }
+        if (chan == "ms") return Res("ماسنجر مش بيقبل إرسال لشخص بالاسم من برا التطبيق. قول: ابعت لـ $name على واتساب أو رسالة نصية")
         if (a.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED)
             return Res("محتاج صلاحية جهات الاتصال عشان أعرف رقم $name. فعّلها من إعدادات التطبيق.")
-        val c = listOf(name, name.removePrefix("ل"), name.removePrefix("الي")).distinct().filter { it.isNotBlank() }
-            .firstNotNullOfOrNull { findContact(it) } ?: return Res("ما لقيتش \"$name\" في جهات الاتصال")
+        val c = resolveContact(Ar.norm(name)) ?: run {
+            val r = Res("ما لقيتش \"$name\" في جهات الاتصال. اسمها ايه عندك في جهات الاتصال؟ هحفظها وما اسألكش تاني")
+            r.followUp = { b ->
+                val c2 = resolveContact(Ar.norm(b))
+                if (c2 == null) Res("برضه ما لقيتش \"${b.trim()}\" في جهات الاتصال")
+                else {
+                    saveAlias(name, c2.first)
+                    if (msg.isBlank()) {
+                        val r2 = Res("حفظت إن $name هي ${c2.first}. أقولها إيه؟")
+                        r2.followUp = { m2 -> confirmSend(c2, chan, m2.trim()) }
+                        r2
+                    } else confirmSend(c2, chan, msg)
+                }
+            }
+            return r
+        }
+        if (msg.isBlank()) {
+            val r = Res("أقول لـ ${c.first} إيه؟")
+            r.followUp = { b -> confirmSend(c, chan, b.trim()) }
+            return r
+        }
+        return confirmSend(c, chan, msg)
+    }
+
+    private fun confirmSend(c: Pair<String, String>, chan: String, msg: String): Res? {
+        if (msg.isBlank()) return Res("ما سمعتش الرسالة. قول: ابعت لـ ${c.first} وقول لها ...")
         val waOk = a.packageManager.getLaunchIntentForPackage("com.whatsapp") != null ||
             a.packageManager.getLaunchIntentForPackage("com.whatsapp.w4b") != null
-        val ch = if (chan.isNotEmpty()) chan else if (waOk) "wa" else "sms"
+        val ch = if (chan.isNotEmpty() && chan != "ms") chan else if (waOk) "wa" else "sms"
         val chName = if (ch == "wa") "واتساب" else "رسالة نصية"
-        val r: Res = if (ch == "sms") {
+        val r: Res
+        if (ch == "sms") {
             if (a.checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED)
                 return Res("محتاج صلاحية الرسايل النصية. فعّلها من إعدادات التطبيق.")
-            Res("هبعت لـ ${c.first} رسالة نصية بتقول: $msg. أبعت؟") { sendSms(c.second, msg) }
+            r = Res("هبعت لـ ${c.first} رسالة نصية بتقول: $msg. أبعت؟") { sendSms(c.second, msg) }
         } else {
             if (!waOk) return Res("واتساب مش متسطّب على التليفون")
-            Res("هبعت لـ ${c.first} على واتساب: $msg. أبعت؟") { sendWhatsapp(c.second, msg) }
+            r = Res("هبعت لـ ${c.first} على واتساب: $msg. أبعت؟") { sendWhatsapp(c.second, msg) }
         }
         r.confirm = true
+        r.body = msg
+        r.rebuild = { nb -> confirmSend(c, chan, nb) }
         r.doneSay = if (ch == "wa" && !autoSendOn()) "تمام، فتحت المحادثة والرسالة جاهزة، اضغط إرسال" else "تمام، بعتّها لـ ${c.first} على $chName"
         return r
     }
@@ -612,6 +721,7 @@ class Commands(private val a: Context, private val nameProvider: () -> String) {
             var bp: Pair<String, String>? = null
             for (c in all) {
                 val x = Phon.cost(sk, c.first) ?: continue
+                if (x > 1) continue   // تطابق قريب بس، مش "جزء من اسم تاني"
                 if (bc == null || x < bc) { bc = x; bp = c }
             }
             if (bp != null) return bp

@@ -3,6 +3,8 @@ package app.zill
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import java.io.File
@@ -42,12 +44,22 @@ class MainActivity : Activity() {
     private lateinit var chatPage: LinearLayout
     private lateinit var tabVoice: TextView
     private lateinit var tabChat: TextView
+    private lateinit var tabLearn: TextView
+    private lateinit var learnPage: LinearLayout
+    private lateinit var learnStats: TextView
+    private lateinit var learnLog: TextView
+    private lateinit var learnScroll: ScrollView
+    private lateinit var learnBtn: TextView
+    @Volatile private var learning = false
+    @Volatile private var learnStop = false
+    private var lastUserText: String? = null
     private lateinit var msgs: LinearLayout
     private lateinit var scroll: ScrollView
     private lateinit var input: EditText
     private val h = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("zill", MODE_PRIVATE) }
     private val cmds by lazy { Commands(this) { userName() } }
+    private val mind by lazy { Mind(this) { userName() } }
     private val engine: Engine by lazy {
         Engines.create(this, { Engines.cfgOf(prefs) }, { userName() }, { prefs.getString("engine", "auto") ?: "auto" })
     }
@@ -132,6 +144,35 @@ class MainActivity : Activity() {
             addView(inputRow, LinearLayout.LayoutParams(-1, -2))
         }
 
+        // ----- واجهة التعلّم -----
+        learnStats = TextView(this).apply { textSize = 15f; setTextColor(Color.WHITE); setPadding(dp(16), dp(12), dp(16), dp(8)) }
+        learnLog = TextView(this).apply {
+            textSize = 14f; setTextColor(0xFFC9CCDA.toInt()); setPadding(dp(16), dp(8), dp(16), dp(16)); setTextIsSelectable(true)
+        }
+        learnScroll = ScrollView(this).apply { addView(learnLog) }
+        fun lbtn(t: String, f: () -> Unit) = TextView(this).apply {
+            text = t; textSize = 14f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+            setPadding(dp(10), dp(12), dp(10), dp(12))
+            background = GradientDrawable().apply { cornerRadius = dp(18).toFloat(); setColor(0xFF6A4FB6.toInt()) }
+            setOnClickListener { f() }
+        }
+        learnBtn = lbtn("ابدأ جلسة تعلّم") { toggleLearn() }
+        val repBtn = lbtn("إرسال التقرير") { shareReport() }
+        val copyBtn = lbtn("نسخ") { copyReport() }
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(12), 0, dp(12), dp(8))
+            addView(learnBtn, LinearLayout.LayoutParams(0, -2, 2f).apply { marginEnd = dp(6) })
+            addView(repBtn, LinearLayout.LayoutParams(0, -2, 2f).apply { marginEnd = dp(6) })
+            addView(copyBtn, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        learnPage = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(learnStats, LinearLayout.LayoutParams(-1, -2))
+            addView(btnRow, LinearLayout.LayoutParams(-1, -2))
+            addView(learnScroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        }
+
         // ----- شريط التبويبات -----
         fun tab(t: String) = TextView(this).apply {
             text = t
@@ -141,17 +182,20 @@ class MainActivity : Activity() {
         }
         tabVoice = tab("🎙  صوتي").apply { setOnClickListener { showTab(true) } }
         tabChat = tab("⌨  كتابة").apply { setOnClickListener { showTab(false) } }
+        tabLearn = tab("🎓  تعلّم").apply { setOnClickListener { showPage(2) } }
         val gear = tab("⚙").apply { setTextColor(Color.WHITE); setOnClickListener { menu() } }
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(tabVoice, LinearLayout.LayoutParams(0, -2, 1f))
             addView(tabChat, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(tabLearn, LinearLayout.LayoutParams(0, -2, 1f))
             addView(gear, LinearLayout.LayoutParams(dp(56), -2))
         }
 
         val content = FrameLayout(this).apply {
             addView(voicePage, FrameLayout.LayoutParams(-1, -1))
             addView(chatPage, FrameLayout.LayoutParams(-1, -1))
+            addView(learnPage, FrameLayout.LayoutParams(-1, -1))
         }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -190,6 +234,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume(); Bus.fg = true; startSvc(); h.post(tick)
+        if (::learnStats.isInitialized) refreshLearn()
         input.hint = "اكتب رسالتك... (" + Engines.activeText(this, prefs).substringBefore("\n").substringBefore(" — ") + ")"
     }
     override fun onPause() { Bus.fg = false; h.removeCallbacks(tick); super.onPause() }
@@ -205,18 +250,116 @@ class MainActivity : Activity() {
     }
 
     // ===== التبويبات =====
-    private fun showTab(voice: Boolean) {
-        voicePage.visibility = if (voice) View.VISIBLE else View.GONE
-        chatPage.visibility = if (voice) View.GONE else View.VISIBLE
-        tabVoice.setTextColor(if (voice) purple else dim)
-        tabChat.setTextColor(if (voice) dim else purple)
-        if (!voice) {
+    private fun showTab(voice: Boolean) = showPage(if (voice) 0 else 1)
+
+    private fun showPage(p: Int) {
+        voicePage.visibility = if (p == 0) View.VISIBLE else View.GONE
+        chatPage.visibility = if (p == 1) View.VISIBLE else View.GONE
+        learnPage.visibility = if (p == 2) View.VISIBLE else View.GONE
+        tabVoice.setTextColor(if (p == 0) purple else dim)
+        tabChat.setTextColor(if (p == 1) purple else dim)
+        tabLearn.setTextColor(if (p == 2) purple else dim)
+        if (p == 1) {
             scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
         } else {
             val tk = input.windowToken
             if (tk != null) (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
                 .hideSoftInputFromWindow(tk, 0)
         }
+        if (p == 2) refreshLearn()
+    }
+
+    // ===== التعلّم من المعلم + التقرير =====
+    private fun refreshLearn() {
+        val cfg = Engines.cfgOf(prefs)
+        learnStats.text = Know.of(this).stats() + "\n" +
+            (if (cfg.second.isBlank()) "⚠ المعلم محتاج مفتاح API أونلاين (⚙ ثم الذكاء أونلاين)" else "المعلم: ${cfg.third}")
+    }
+
+    private fun logLine(s: String) {
+        learnLog.append(s + "\n\n")
+        learnScroll.post { learnScroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun toggleLearn() {
+        if (learning) { learnStop = true; learnBtn.text = "بوقف..."; return }
+        val cfg = Engines.cfgOf(prefs)
+        val hasKey = cfg.second.isNotBlank()
+        val items = arrayOf(
+            "عن طريق تطبيق جيميناي المتسطّب (تجريبي، من غير مفتاح)",
+            "عن طريق مفتاح API ${if (hasKey) "(موجود)" else "(مش موجود)"}",
+            "احصل على مفتاح API مجاني"
+        )
+        AlertDialog.Builder(this).setTitle("المعلم يكون ايه؟").setItems(items) { _, i ->
+            when (i) {
+                0 -> startViaApp()
+                1 -> if (!hasKey) Toast.makeText(this, "حط المفتاح من ⚙ ثم الذكاء (محادثة طبيعية أونلاين)", Toast.LENGTH_LONG).show()
+                     else askCount { n -> startLearn(cfg, n) }
+                2 -> go(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")))
+            }
+        }.show()
+    }
+
+    private fun askCount(f: (Int) -> Unit) {
+        AlertDialog.Builder(this).setTitle("كام سؤال في الجلسة؟")
+            .setItems(arrayOf("5 أسئلة", "10 أسئلة", "20 سؤال")) { _, i -> f(intArrayOf(5, 10, 20)[i]) }.show()
+    }
+
+    private fun startViaApp() {
+        if (!GemBridge.installed(this)) { Toast.makeText(this, "تطبيق جيميناي مش متسطّب", Toast.LENGTH_LONG).show(); return }
+        if (!GemBridge.serviceOn(this)) {
+            Toast.makeText(this, "فعّل «ظل - إرسال الرسائل» من إمكانية الوصول الأول", Toast.LENGTH_LONG).show()
+            go(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            return
+        }
+        askCount { n -> startLearnApp(n) }
+    }
+
+    private fun startLearnApp(n: Int) {
+        learning = true; learnStop = false
+        learnBtn.text = "إيقاف الجلسة"
+        logLine("▶ جلسة عن طريق تطبيق جيميناي ($n سؤال). الشاشة هتتنقل بين جيميناي وظل لوحدها، متلمسش التليفون")
+        Thread {
+            val st = try {
+                Teacher.sessionApp(this, n, { q -> mind.probe(q) }, { l -> runOnUiThread { logLine(l) } }, { learnStop })
+            } catch (e: Exception) { runOnUiThread { logLine("⚠ ${e.message}") }; null }
+            learning = false
+            runOnUiThread {
+                learnBtn.text = "ابدأ جلسة تعلّم"
+                if (st != null) logLine("✅ خلصت: سأل ${st.asked}، اتعلّم ${st.taught}، فشل ${st.failed}")
+                refreshLearn()
+            }
+        }.start()
+    }
+
+    private fun startLearn(cfg: Triple<String, String, String>, n: Int) {
+        learning = true; learnStop = false
+        learnBtn.text = "إيقاف الجلسة"
+        logLine("▶ بدأت جلسة تعلّم ($n سؤال). سيبها شغالة والشاشة مفتوحة")
+        Thread {
+            val st = try {
+                Teacher.session(this, cfg, n, { q -> mind.probe(q) }, { l -> runOnUiThread { logLine(l) } }, { learnStop })
+            } catch (e: Exception) { runOnUiThread { logLine("⚠ ${e.message}") }; null }
+            learning = false
+            runOnUiThread {
+                learnBtn.text = "ابدأ جلسة تعلّم"
+                if (st != null) logLine("✅ خلصت: سأل ${st.asked}، كان عارف ${st.known}، اتحسّن ${st.improved}، اتعلّم ${st.taught}، فشل ${st.failed}")
+                refreshLearn()
+            }
+        }.start()
+    }
+
+    private fun reportText(): String = Know.of(this).report(prefs, ver())
+
+    private fun shareReport() {
+        val i = Intent(Intent.ACTION_SEND).setType("text/plain")
+            .putExtra(Intent.EXTRA_SUBJECT, "تقرير تعلّم ظل").putExtra(Intent.EXTRA_TEXT, reportText().take(90_000))
+        go(Intent.createChooser(i, "ابعت التقرير"))
+    }
+
+    private fun copyReport() {
+        (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("zill", reportText()))
+        Toast.makeText(this, "اتنسخ التقرير", Toast.LENGTH_SHORT).show()
     }
 
     // ===== وضع الميكروفون =====
@@ -259,6 +402,7 @@ class MainActivity : Activity() {
     }
 
     private fun persist(t: String, mine: Boolean) {
+        if (mine) lastUserText = t else lastUserText?.let { u -> Know.of(this).turn(u, t); lastUserText = null }
         val arr = try { JSONArray(prefs.getString("chat", "[]")) } catch (e: Exception) { JSONArray() }
         arr.put(JSONObject().put("m", mine).put("t", t))
         val out = JSONArray()
@@ -277,6 +421,8 @@ class MainActivity : Activity() {
             addBubble(o.getString("t"), o.getBoolean("m"), false)
         }
     }
+
+    private var pendingFollow: ((String) -> Res?)? = null
 
     private fun clearChat() {
         prefs.edit().remove("chat").apply()
@@ -298,6 +444,7 @@ class MainActivity : Activity() {
 
     private fun showRes(r: Res) {
         addBubble(r.say, false)
+        if (r.followUp != null) { pendingFollow = r.followUp; return }
         if (r.confirm) showConfirm(r) else runAfter(r)
     }
 
@@ -306,16 +453,27 @@ class MainActivity : Activity() {
         if (t.isEmpty()) return
         input.setText("")
         addBubble(t, true)
-        cmds.chatOff = engine.enabled()
+        val pf = pendingFollow
+        if (pf != null) {
+            pendingFollow = null
+            val low = Ar.norm(t)
+            val rr = if (low in setOf("لا", "الغي", "بلاش", "كنسل")) null else try { pf(t) } catch (e: Exception) { null }
+            if (rr != null) showRes(rr) else addBubble("تمام، لغيتها", false)
+            return
+        }
+        cmds.chatOff = true
         val res = try { cmds.runOrNull(listOf(t)) } catch (e: Exception) { Res("حصلت مشكلة: ${e.javaClass.simpleName}") }
         if (res != null) { showRes(res); return }
-        if (!engine.enabled()) { addBubble(cmds.run(listOf(t)).say, false); return }
+        val mr = mind.respond(t)
+        if (mr != null) { showRes(mr); return }
+        if (!engine.enabled()) { showRes(mind.unknown(t)); return }
         val typing = addBubble("...", false, false)
         Thread {
             val ans = try { engine.ask(t) } catch (e: Exception) { "مش قادر أوصل للذكاء: ${e.message ?: e.javaClass.simpleName}" }
             runOnUiThread {
                 val c = extractCmd(ans)
                 val r = if (c != null) cmds.runOrNull(listOf(c)) else null
+                if (r?.followUp != null) pendingFollow = r.followUp
                 if (r != null && r.confirm) {
                     typing.text = r.say; persist(r.say, false); showConfirm(r); return@runOnUiThread
                 }

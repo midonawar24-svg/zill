@@ -29,12 +29,14 @@ class Brain(private val cfg: () -> Triple<String, String, String>, private val u
             "لو المستخدم عايز تنفيذ حاجة على التليفون (منبه، تايمر، فتح تطبيق، اتصال، بحث في جوجل، كشاف، طريق)، " +
             "ردك يكون سطر واحد بس بالشكل ده: CMD: ثم الأمر بصيغة بسيطة، من غير أي كلام تاني. " +
             "أمثلة: CMD: اظبط المنبه الساعة 6 الصبح ، CMD: تايمر 10 دقايق ، CMD: افتح واتساب ، CMD: اتصل بماما ، " +
-            "CMD: دور على اسعار الدهب ، CMD: شغل الكشاف ، CMD: وديني الهرم ، CMD: ابعت لاختي على واتساب وقول لها انا جاي. " +
-            "غير كده متقولش إنك نفذت حاجة."
+            "CMD: دور على اسعار الدهب ، CMD: شغل الكشاف ، CMD: وديني الهرم ، CMD: ابعت لاختي على واتساب وقول لها انا جاي ، CMD: رد عليه وقول لها انا جاي ، CMD: اخر رسالة ، CMD: سجل ملاحظة اشتري لبن ، " +
+            "CMD: ضيف لبن لقايمة التسوق ، CMD: احسب 15 في 7 ، CMD: الاغنية الجاية ، CMD: ضيف ميعاد دكتور بكره الساعة 5 ، CMD: متزعجنيش ساعة ، CMD: اعتبر ماما مهمة. " +
+            "غير كده متقولش إنك نفذت حاجة." + Know.factsLine()
     }
 
     /** بيشتغل على thread تانية (فيه اتصال نت) */
     override fun ask(text: String): String {
+        if (hist.isEmpty()) Know.appCtx?.let { c -> hist.addAll(Know.of(c).recentPairs(8)) }
         val (url, key, model) = cfg()
         val msgs = JSONArray()
         msgs.put(JSONObject().put("role", "system").put("content", system()))

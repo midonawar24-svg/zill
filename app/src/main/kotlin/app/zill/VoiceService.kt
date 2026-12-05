@@ -43,9 +43,11 @@ object Bus {
     @Volatile var fg = false        // التطبيق مفتوح قدام المستخدم
     @Volatile var sendUntil = 0L      // مهلة الإرسال التلقائي على واتساب
     @Volatile var stt = ""          // محرك التعرف على الكلام المستخدم
+    @Volatile var lastMsg: Msg? = null
+    val recent = ArrayList<Msg>()
 }
 
-class Msg(val sender: String, val text: String, val app: String)
+class Msg(val sender: String, val text: String, val app: String, val act: Notification.Action? = null)
 
 class VoiceService : Service(), TextToSpeech.OnInitListener {
     private val h = Handler(Looper.getMainLooper())
@@ -66,6 +68,8 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
     private var busyRetries = 0
     private var curVoice: String? = null
     private var lastHeard = ""
+    private val mind by lazy { Mind(this) { userName() } }
+    private var lastHeard: String? = null
     private var errCount = 0
     private var thinking = false
     private var sleeping = false
@@ -339,6 +343,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
         tts.setSpeechRate(prefs.getFloat("rate", 1.0f))
         Bus.state = 3
         tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "u")
+        lastHeard?.let { u -> Know.of(this).turn(u, t); lastHeard = null }
     }
 
     private fun spoke() {
@@ -575,16 +580,20 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
             }
             return
         }
-        if ((n.contains("رسايل") || n.contains("رسائل") || n.contains("اشعارات")) &&
+        if (!n.contains("اخر") && !n.contains("اكتم") && !n.contains("رجع") && !n.contains("مهم") &&
+            (n.contains("رسايل") || n.contains("رسائل") || n.contains("اشعارات")) &&
             (n.contains("اقر") || n.contains("فيه") || n.contains("في ") || n.contains("عندي") || n.contains("جالي"))) {
             readMissed(); return
         }
-        cmds.chatOff = brain.enabled()
+        lastHeard = heard
+        cmds.chatOff = true
         val res = cmds.runOrNull(cl)
         if (res != null) { deliver(res, "«$heard»\n${res.say}"); return }
+        val mr = mind.respond(cl[0])
+        if (mr != null) { deliver(mr, "«$heard»\n${mr.say}"); return }
         if (brain.enabled()) { think(cl[0]); return }
-        val r = cmds.run(cl)
-        say(r.say, "«$heard»\n${r.say}")
+        val u = mind.unknown(cl[0])
+        deliver(u, "«$heard»\n${u.say}")
     }
 
     private val stopWords = setOf(
@@ -631,6 +640,11 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
     fun onIncoming(m: Msg) {
         h.post {
             if (!seen.add(m.app + "|" + m.sender + "|" + m.text)) return@post
+            if (Extras.isMuted(this, m.sender)) return@post
+            Bus.lastMsg = m
+            Bus.recent.add(0, m)
+            while (Bus.recent.size > 10) Bus.recent.removeAt(Bus.recent.size - 1)
+            if (System.currentTimeMillis() < prefs.getLong("dnd_until", 0L)) { missed.add(m); return@post }
             queue.addLast(m)
             pump()
         }
@@ -643,6 +657,12 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
         if (queue.isEmpty()) return
         if (busy()) { h.postDelayed({ pump() }, 3000); return }
         val m = queue.removeFirst()
+        if (Extras.isVip(this, m.sender)) {
+            cur = null
+            unsleep(); session = true; touch()
+            deliver(offerRes(m, "${m.sender} بيقول: ${m.text}"), "${m.sender}: ${m.text}")
+            return
+        }
         cur = m
         unsleep()
         askMode = 1; askTries = 0; session = true; touch()
@@ -685,8 +705,75 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
         else h.postDelayed({ startIfIdle() }, 200)
     }
 
+    // ===== الرد على الرسايل =====
+    private fun chanOfApp(app: String): String {
+        val x = app.lowercase()
+        return when {
+            x.contains("whatsapp") || x.contains("واتس") -> "wa"
+            x.contains("messag") || x.contains("sms") || x.contains("رسائل") || x.contains("رسايل") -> "sms"
+            else -> ""
+        }
+    }
+
+    fun offerRes(m: Msg, txt: String): Res {
+        val r = Res("$txt. تحب ترد؟")
+        r.followUp = { ans ->
+            val t = Ar.norm(ans).split(" ")
+            when {
+                t.size <= 3 && t.any { it in setOf("لا", "لاء", "بلاش", "كفايه", "مش") } -> Res("تمام يا ${userName()}")
+                t.any { it == "اتصل" || it == "كلمه" || it == "كلميه" || it == "كلمها" } -> cmds.callByName(Ar.norm(m.sender))
+                else -> {
+                    val body = Extras.stripLead(ans)
+                    if (body.isBlank()) askReplyBody(m) else confirmReply(m, body)
+                }
+            }
+        }
+        return r
+    }
+
+    private fun askReplyBody(m: Msg): Res {
+        val r = Res("قول الرد")
+        r.followUp = { b -> confirmReply(m, b.trim()) }
+        return r
+    }
+
+    private fun confirmReply(m: Msg, body: String): Res {
+        if (body.isBlank()) return Res("ما سمعتش الرد")
+        if (m.act == null) {
+            return cmds.sendFlow(m.sender, chanOfApp(m.app), body) ?: Res("مقدرتش أرد على ${m.sender}")
+        }
+        val r = Res("هرد على ${m.sender}: $body. أبعت؟") { sendReply(m, body) }
+        r.doneSay = "تمام، رديت على ${m.sender}"
+        r.confirm = true
+        r.body = body
+        r.rebuild = { nb -> confirmReply(m, nb) }
+        return r
+    }
+
+    fun replyRes(body: String): Res {
+        val m = Bus.lastMsg ?: return Res("مفيش رسالة أرد عليها")
+        return if (body.isBlank()) askReplyBody(m) else confirmReply(m, body)
+    }
+
+    private fun sendReply(m: Msg, body: String) {
+        val act = m.act ?: return
+        val ris = act.remoteInputs ?: return
+        val i = Intent()
+        val b = Bundle()
+        for (ri in ris) b.putCharSequence(ri.resultKey, body)
+        android.app.RemoteInput.addResultsToIntent(ris, i, b)
+        try { act.actionIntent.send(this, 0, i) } catch (e: Exception) { Bus.status = "الرد فشل: ${e.javaClass.simpleName}" }
+    }
+
     /** بيسلّم نتيجة أمر: لو محتاجة تأكيد بيسأل الأول */
     private fun deliver(r: Res, shown: String) {
+        if (r.followUp != null) {
+            pendingRes = r
+            askMode = 4; askTries = 0; session = true; touch()
+            askDeadline = SystemClock.elapsedRealtime() + 30_000
+            say(r.say, shown)
+            return
+        }
         if (!r.confirm) { say(r.say, shown, r.after); return }
         pendingRes = r
         askMode = 3; askTries = 0; session = true; touch()
@@ -696,6 +783,34 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
 
     private fun answerConfirm(heard: String) {
         val t = Ar.norm(heard).split(" ")
+        val rr = pendingRes
+        val rb = rr?.rebuild
+        if (rr != null && rb != null) {
+            val first = t.firstOrNull() ?: ""
+            val isAdd = first in setOf("ضيف", "زود", "كمل")
+            val isEdit = t.take(3).any { it in setOf("غير", "غيري", "عدل", "عدلي", "بدل", "بدلي") }
+            if (isAdd || isEdit) {
+                val tail = Extras.stripLead(heard)
+                askMode = 0; pendingRes = null
+                val nx: Res? = when {
+                    isAdd && tail.isNotBlank() -> rb(rr.body + " " + tail)
+                    isEdit && tail.isNotBlank() -> rb(tail)
+                    else -> null
+                }
+                if (nx != null) deliver(nx, "«$heard»\n${nx.say}")
+                else {
+                    val q = Res("قول الرسالة الجديدة")
+                    q.followUp = { b -> rb(b.trim()) }
+                    deliver(q, "قول الرسالة الجديدة")
+                }
+                return
+            }
+            if (t.any { it in setOf("تاني", "كرر", "كررها", "اعد", "اسمعها") }) {
+                askDeadline = SystemClock.elapsedRealtime() + 25_000
+                say(rr.say, "«$heard»\n${rr.say}")
+                return
+            }
+        }
         val no = t.any { it in setOf("لا", "لاء", "الغي", "كنسل", "بلاش", "وقف", "لغي", "مش") } || Ar.norm(heard).contains("مش عايز")
         val yes = !no && t.any { it in yesWords || it in setOf("ابعت", "ابعتها", "ابعتي", "بعتها", "ايوه", "اه", "ياله", "يلا") }
         val r = pendingRes
@@ -706,8 +821,20 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    private fun answerFollow(heard: String) {
+        val r = pendingRes
+        val t = Ar.norm(heard).split(" ")
+        val cancel = t.size <= 3 && t.any { it in setOf("لا", "لاء", "الغي", "كنسل", "بلاش", "وقف", "لغي", "خلاص") }
+        askMode = 0; pendingRes = null
+        if (cancel || r == null) { say("تمام يا ${userName()}، لغيتها"); return }
+        val next = try { r.followUp?.invoke(heard) } catch (e: Exception) { null }
+        if (next == null) { say("ما فهمتش، لغيت الأمر"); return }
+        deliver(next, "«$heard»\n${next.say}")
+    }
+
     private fun answerAsk(heard: String) {
         if (askMode == 3) { answerConfirm(heard); return }
+        if (askMode == 4) { answerFollow(heard); return }
         val n = Ar.norm(heard)
         val t = n.split(" ")
         val dismiss = n.contains("متفكر") || n.contains("ما تفكر") || n.contains("كفايه") || n.contains("الغي")
@@ -724,11 +851,12 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
             }
             yes -> {
                 val m = cur
+                val wasOne = askMode == 1 && m != null
                 val txt = if (askMode == 1 && m != null) "${m.sender} بيقول: ${m.text}"
                           else missed.joinToString(". ") { "${it.sender} بيقول: ${it.text}" }
                 if (askMode == 2) { missed.clear(); h.removeCallbacks(remindR) }
                 cur = null; askMode = 0
-                say(txt)
+                if (wasOne && m != null) deliver(offerRes(m, txt), txt) else say(txt)
             }
             later -> postpone(true)
             no -> postpone(false)
