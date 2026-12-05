@@ -1,6 +1,8 @@
 package app.zill
 
 import android.accessibilityservice.AccessibilityService
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
@@ -17,6 +19,15 @@ import java.util.concurrent.TimeUnit
  */
 object GemBridge {
     const val PKG = "com.google.android.apps.bard"
+    /** جيميناي ممكن يفتح من تطبيقه أو من تطبيق جوجل (حسب الموبايل) */
+    val PKGS = setOf("com.google.android.apps.bard", "com.google.android.googlequicksearchbox")
+
+    /** بيتحط من AutoSend لما الخدمة تشتغل */
+    @Volatile var svc: AccessibilityService? = null
+    /** MainActivity بتحدّثه: هل ظل شغال في وضع الشاشة المقسومة؟ */
+    @Volatile var inMulti = false
+    @Volatile var seenPkgs = ""
+    @Volatile private var triedOpenField = 0L
 
     @Volatile var active = false
     @Volatile var dump = ""
@@ -47,7 +58,14 @@ object GemBridge {
         startedAt = SystemClock.elapsedRealtime(); sentAt = 0L; lastChange = 0L
         active = true
         try {
-            app.startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP))
+            // الشاشة المقسومة: ظل فوق وجيميناي تحت، والاتنين باينين
+            if (!inMulti) {
+                val ok = svc?.performGlobalAction(AccessibilityService.GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN) ?: false
+                if (ok) { var w = 0; while (!inMulti && w < 30) { Thread.sleep(100); w++ }; Thread.sleep(600) }
+            }
+            val flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                (if (inMulti) Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT else 0)
+            app.startActivity(launch.addFlags(flags))
             val ok = l.await(110, TimeUnit.SECONDS)
             val a = answer
             if (!ok || a.isNullOrBlank()) {
@@ -65,7 +83,7 @@ object GemBridge {
             val st = state
             active = false
             state = 0
-            if (st != 4) {
+            if (st != 4 && !inMulti) {
                 try { app.startActivity(Intent(app, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)) } catch (e: Exception) {}
             }
         }
@@ -76,16 +94,30 @@ object GemBridge {
         if (!active) return
         val now = SystemClock.elapsedRealtime()
         if (state == 1 && now - startedAt > 30_000) { latch?.countDown(); return }
-        val root = svc.rootInActiveWindow ?: return
-        if (root.packageName?.toString() != PKG) return
+        val root = gemRoot(svc) ?: return
         when (state) {
             1 -> {
                 val et = findEditable(root)
                 if (et != null) {
                     baseline = texts(root).toSet()
+                    et.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                    et.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     val args = Bundle()
                     args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, question)
-                    if (et.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) { state = 2; lastChange = now }
+                    var done = et.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                    if (!done) { // بديل: لصق من الحافظة
+                        try {
+                            val cm = svc.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("q", question))
+                            done = et.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                        } catch (e: Exception) {}
+                    }
+                    if (done) { state = 2; lastChange = now }
+                } else if (now - triedOpenField > 2500) {
+                    // خانة الكتابة مش ظاهرة: جرّب تضغط على "اسأل جيميناي" / زر الكيبورد
+                    triedOpenField = now
+                    val opener = findOpener(root)
+                    if (opener != null) click(opener)
                 }
             }
             2 -> {
@@ -101,13 +133,49 @@ object GemBridge {
                     answer = cur.joinToString(" ")
                     state = 4
                     latch?.countDown()
-                    try {
+                    if (!inMulti) try {
                         svc.startActivity(Intent(svc, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
                     } catch (e: Exception) {}
                 } else if (now - sentAt > 100_000) latch?.countDown()
             }
         }
-        if (state in 1..3) dump = describe(root)
+        if (state in 1..3) dump = "الحزم اللي شفتها: $seenPkgs\n" + describe(root)
+    }
+
+    /** بيدور على نافذة جيميناي بين كل النوافذ الظاهرة (مش بس النافذة النشطة) */
+    private fun gemRoot(svc: AccessibilityService): AccessibilityNodeInfo? {
+        val seen = StringBuilder()
+        var found: AccessibilityNodeInfo? = null
+        try {
+            for (w in svc.windows) {
+                val r = w.root ?: continue
+                val pk = r.packageName?.toString() ?: ""
+                seen.append(pk).append(" ")
+                if (found == null && pk in PKGS) found = r
+            }
+        } catch (e: Exception) {}
+        if (found == null) {
+            val r = svc.rootInActiveWindow
+            if (r != null) {
+                val pk = r.packageName?.toString() ?: ""
+                seen.append("(active:").append(pk).append(")")
+                if (pk in PKGS) found = r
+            }
+        }
+        seenPkgs = seen.toString().trim()
+        return found
+    }
+
+    private fun findOpener(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        var r: AccessibilityNodeInfo? = null
+        walk(root, 0) {
+            if (r == null) {
+                val l = label(it)
+                if (l.contains("ask gemini") || l.contains("type a prompt") || l.contains("enter a prompt") ||
+                    l.contains("اسأل") || l.contains("اكتب") || l.contains("keyboard") || l.contains("type")) r = it
+            }
+        }
+        return r
     }
 
     private fun walk(n: AccessibilityNodeInfo?, depth: Int, f: (AccessibilityNodeInfo) -> Unit) {
@@ -121,7 +189,7 @@ object GemBridge {
 
     private fun findEditable(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         var r: AccessibilityNodeInfo? = null
-        walk(root, 0) { if (r == null && it.isEditable) r = it }
+        walk(root, 0) { if (r == null && (it.isEditable || it.className?.toString()?.endsWith("EditText") == true)) r = it }
         return r
     }
 

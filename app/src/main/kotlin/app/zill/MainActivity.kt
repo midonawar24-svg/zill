@@ -233,9 +233,13 @@ class MainActivity : Activity() {
     }
 
     override fun onResume() {
-        super.onResume(); Bus.fg = true; startSvc(); h.post(tick)
+        super.onResume(); Bus.fg = true; GemBridge.inMulti = isInMultiWindowMode; startSvc(); h.post(tick)
         if (::learnStats.isInitialized) refreshLearn()
         input.hint = "اكتب رسالتك... (" + Engines.activeText(this, prefs).substringBefore("\n").substringBefore(" — ") + ")"
+    }
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: android.content.res.Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        GemBridge.inMulti = isInMultiWindowMode
     }
     override fun onPause() { Bus.fg = false; h.removeCallbacks(tick); super.onPause() }
 
@@ -318,7 +322,7 @@ class MainActivity : Activity() {
     private fun startLearnApp(n: Int) {
         learning = true; learnStop = false
         learnBtn.text = "إيقاف الجلسة"
-        logLine("▶ جلسة عن طريق تطبيق جيميناي ($n سؤال). الشاشة هتتنقل بين جيميناي وظل لوحدها، متلمسش التليفون")
+        logLine("▶ جلسة عن طريق تطبيق جيميناي ($n سؤال). الشاشة هتتقسم: ظل فوق وجيميناي تحت، والاتنين باينين. متلمسش التليفون")
         Thread {
             val st = try {
                 Teacher.sessionApp(this, n, { q -> mind.probe(q) }, { l -> runOnUiThread { logLine(l) } }, { learnStop })

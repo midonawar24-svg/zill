@@ -14,11 +14,13 @@ class AutoSend : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        GemBridge.svc = this
         h.postDelayed(tick, 1000L)
     }
 
     override fun onDestroy() {
         h.removeCallbacks(tick)
+        if (GemBridge.svc === this) GemBridge.svc = null
         super.onDestroy()
     }
 
