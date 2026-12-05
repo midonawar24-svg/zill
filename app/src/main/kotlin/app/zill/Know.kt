@@ -18,6 +18,7 @@ class Know private constructor(ctx: Context) : SQLiteOpenHelper(ctx.applicationC
     class L(val q: String, val a: String, val src: String, val toks: List<String>)
 
     private var cache: List<L>? = null
+    private var index: HashMap<String, ArrayList<Int>> = HashMap()
     private var turns = 0
 
     companion object {
@@ -119,7 +120,7 @@ class Know private constructor(ctx: Context) : SQLiteOpenHelper(ctx.applicationC
             cv.put("a", a.trim()); cv.put("src", src)
             db.insert("learned", null, cv)
             db.execSQL("UPDATE gaps SET resolved=1 WHERE qn=?", arrayOf(qn))
-            db.execSQL("DELETE FROM learned WHERE id < (SELECT MAX(id) - 5000 FROM learned)")
+            db.execSQL("DELETE FROM learned WHERE id < (SELECT MAX(id) - 60000 FROM learned)")
             cache = null
         } catch (e: Exception) {}
     }
@@ -138,6 +139,9 @@ class Know private constructor(ctx: Context) : SQLiteOpenHelper(ctx.applicationC
                 while (c.moveToNext()) l.add(L(c.getString(0), c.getString(1), c.getString(2), toks(c.getString(0))))
             }
         } catch (e: Exception) {}
+        val ix = HashMap<String, ArrayList<Int>>()
+        for ((i, x) in l.withIndex()) for (t in x.toks.toSet()) ix.getOrPut(t) { ArrayList() }.add(i)
+        index = ix
         cache = l
         return l
     }
@@ -146,9 +150,14 @@ class Know private constructor(ctx: Context) : SQLiteOpenHelper(ctx.applicationC
     fun best(q: String): Pair<String, Double>? {
         val qt = toks(q)
         if (qt.isEmpty()) return null
+        val list = all()
+        // بنقارن بس بالإجابات اللي بتشارك السؤال في كلمة على الأقل (أسرع بكتير لما الذاكرة بالآلاف)
+        val cand = HashSet<Int>()
+        for (t in qt) index[t]?.let { cand.addAll(it.take(3000)) }
         var b: L? = null
         var bs = 0.0
-        for (x in all()) {
+        for (i in cand) {
+            val x = list[i]
             val s = score(qt, x.toks)
             if (s > bs) { bs = s; b = x }
         }
@@ -199,9 +208,10 @@ class Know private constructor(ctx: Context) : SQLiteOpenHelper(ctx.applicationC
         val u = count("SELECT COUNT(*) FROM learned WHERE src='user'")
         val t = count("SELECT COUNT(*) FROM learned WHERE src='teacher'")
         val ga = count("SELECT COUNT(*) FROM learned WHERE src='gemini-app'")
+        val co = count("SELECT COUNT(*) FROM learned WHERE src='council'")
         val go = count("SELECT COUNT(*) FROM gaps WHERE resolved=0")
         val gr = count("SELECT COUNT(*) FROM gaps WHERE resolved=1")
-        return "محادثات محفوظة: $convo\nإجابات متعلّمة: $ln (منك: $u، من المعلم: $t، من تطبيق جيميناي: $ga)\n" +
+        return "محادثات محفوظة: $convo\nإجابات متعلّمة: $ln (منك: $u، من المعلم: $t، من تطبيق جيميناي: $ga، من المجلس: $co)\n" +
             "حاجات ما عرفش يرد عليها: $go (اتحلّت: $gr)"
     }
 
@@ -242,11 +252,32 @@ class Know private constructor(ctx: Context) : SQLiteOpenHelper(ctx.applicationC
         try {
             readableDatabase.rawQuery("SELECT q, a, src FROM learned ORDER BY id DESC LIMIT 40", null).use { c ->
                 while (c.moveToNext()) {
-                    val s = when (c.getString(2)) { "user" -> "منك"; "teacher" -> "المعلم"; "gemini-app" -> "تطبيق جيميناي"; else -> c.getString(2) }
+                    val s = when (c.getString(2)) { "user" -> "منك"; "teacher" -> "المعلم"; "gemini-app" -> "تطبيق جيميناي"; "council" -> "المجلس"; else -> c.getString(2) }
                     sb.append("  - \"").append(c.getString(0)).append("\" ← \"").append(c.getString(1)).append("\" [").append(s).append("]\n")
                 }
             }
         } catch (e: Exception) {}
         return sb.toString()
+    }
+
+    // ---------- تصدير بيانات التدريب (JSONL بصيغة محادثة) ----------
+    /** كل اللي اتعلّمه + محادثاتك الحقيقية، كل سطر مثال تدريب. بيرجّع عدد الأمثلة ويكتب في out */
+    @Synchronized
+    fun exportJsonl(system: String, out: java.io.Writer, includeConvo: Boolean = false): Int {
+        var n = 0
+        fun ex(q: String, a: String) {
+            val uq = q.replace("{n}", "صاحبي").trim(); val ua = a.replace("يا {n}", "يا صاحبي").replace("{n}", "صاحبي").trim()
+            if (uq.length < 2 || ua.length < 2) return
+            val m = JSONArray()
+                .put(JSONObject().put("role", "system").put("content", system))
+                .put(JSONObject().put("role", "user").put("content", uq))
+                .put(JSONObject().put("role", "assistant").put("content", ua))
+            out.write(JSONObject().put("messages", m).toString()); out.write("\n"); n++
+        }
+        try {
+            readableDatabase.rawQuery("SELECT q, a FROM learned", null).use { c -> while (c.moveToNext()) ex(c.getString(0), c.getString(1)) }
+            if (includeConvo) readableDatabase.rawQuery("SELECT u, a FROM convo", null).use { c -> while (c.moveToNext()) ex(c.getString(0), c.getString(1)) }
+        } catch (e: Exception) {}
+        return n
     }
 }

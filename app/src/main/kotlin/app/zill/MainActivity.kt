@@ -159,12 +159,14 @@ class MainActivity : Activity() {
         learnBtn = lbtn("ابدأ جلسة تعلّم") { toggleLearn() }
         val repBtn = lbtn("إرسال التقرير") { shareReport() }
         val copyBtn = lbtn("نسخ") { copyReport() }
+        val expBtn = lbtn("تصدير للتدريب") { exportTraining() }
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(12), 0, dp(12), dp(8))
             addView(learnBtn, LinearLayout.LayoutParams(0, -2, 2f).apply { marginEnd = dp(6) })
             addView(repBtn, LinearLayout.LayoutParams(0, -2, 2f).apply { marginEnd = dp(6) })
-            addView(copyBtn, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(copyBtn, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
+            addView(expBtn, LinearLayout.LayoutParams(0, -2, 2f))
         }
         learnPage = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -274,6 +276,16 @@ class MainActivity : Activity() {
     }
 
     // ===== التعلّم من المعلم + التقرير =====
+    private var lastLearnLog = ""
+    private val learnPoll: Runnable = object : Runnable {
+        override fun run() {
+            val t = Learner.lines()
+            if (t != lastLearnLog) { lastLearnLog = t; learnLog.text = t; learnScroll.post { learnScroll.fullScroll(View.FOCUS_DOWN) } }
+            if (::learnStats.isInitialized) refreshLearn()
+            if (Learner.running || CmdGen.running || CloudTrainer.running) h.postDelayed(this, 2000L)
+        }
+    }
+
     private fun refreshLearn() {
         val cfg = Engines.cfgOf(prefs)
         learnStats.text = Know.of(this).stats() + "\n" +
@@ -289,19 +301,58 @@ class MainActivity : Activity() {
         if (learning) { learnStop = true; learnBtn.text = "بوقف..."; return }
         val cfg = Engines.cfgOf(prefs)
         val hasKey = cfg.second.isNotBlank()
-        val items = arrayOf(
-            "عن طريق تطبيق جيميناي المتسطّب (تجريبي، من غير مفتاح)",
-            "عن طريق مفتاح API ${if (hasKey) "(موجود)" else "(مش موجود)"}",
-            "احصل على مفتاح API مجاني"
-        )
-        AlertDialog.Builder(this).setTitle("المعلم يكون ايه؟").setItems(items) { _, i ->
-            when (i) {
-                0 -> startViaApp()
-                1 -> if (!hasKey) Toast.makeText(this, "حط المفتاح من ⚙ ثم الذكاء (محادثة طبيعية أونلاين)", Toast.LENGTH_LONG).show()
-                     else askCount { n -> startLearn(cfg, n) }
-                2 -> go(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")))
+        val np = Council.providers(this).size
+        val busy = Learner.running || CmdGen.running || CloudTrainer.running
+        val opts = ArrayList<Pair<String, () -> Unit>>()
+        fun needKey(f: () -> Unit) = { if (np == 0) Toast.makeText(this, "حط مفتاح ذكاء الأول من ⚙ ثم الذكاء", Toast.LENGTH_LONG).show() else f() }
+        if (busy) opts.add("⏹ إيقاف اللي شغال في الخلفية" to { LearnService.stop(this); logLine("⏹ بوقف...") })
+        else {
+            opts.add("✦ تلقائي بالكامل: يتعلّم ← يولّد أوامر ← يدرّب نفسه ← يركّب النموذج" to needKey {
+                CloudTrainer.ready(this)?.let { m -> Toast.makeText(this, m, Toast.LENGTH_LONG).show(); trainDialog(); return@needKey }
+                LearnService.start(this, 1500, "auto"); logLine("▶ بدأ الوضع التلقائي في الخلفية (هياخد ساعات). تقدر تقفل الشاشة"); h.post(learnPoll)
+            })
+            opts.add("تعلّم في الخلفية بالمجلس ($np مزوّد)" to needKey {
+                AlertDialog.Builder(this).setTitle("كام إجابة يتعلّمها؟").setItems(arrayOf("200", "1000", "3000", "10000")) { _, j ->
+                    LearnService.start(this, intArrayOf(200, 1000, 3000, 10000)[j]); logLine("▶ بدأ التعلّم في الخلفية"); h.post(learnPoll)
+                }.show()
+            })
+            opts.add("ولّد أمثلة أوامر (موجود ${CmdGen.count(this)})" to needKey { LearnService.start(this, 12, "cmd"); logLine("▶ بولّد أمثلة أوامر"); h.post(learnPoll) })
+            opts.add("درّب النموذج الآن (سحابي) وركّبه" to {
+                CloudTrainer.ready(this)?.let { m -> Toast.makeText(this, m, Toast.LENGTH_LONG).show(); trainDialog() }
+                    ?: run { LearnService.start(this, 0, "train"); logLine("▶ بدأ التدريب السحابي"); h.post(learnPoll) }
+            })
+            opts.add("إعداد التدريب السحابي (Hugging Face + Kaggle)" to { trainDialog() })
+            opts.add("عن طريق تطبيق جيميناي المتسطّب (تجريبي، لازم الشاشة تبان)" to { startViaApp() })
+            opts.add("جلسة قديمة بمفتاح API ${if (hasKey) "" else "(مفيش مفتاح)"}" to {
+                if (!hasKey) Toast.makeText(this, "حط المفتاح من ⚙ ثم الذكاء", Toast.LENGTH_LONG).show() else askCount { n -> startLearn(cfg, n) }
+            })
+            opts.add("احصل على مفتاح API مجاني" to { go(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey"))) })
+        }
+        AlertDialog.Builder(this).setTitle("التعلّم").setItems(opts.map { it.first }.toTypedArray()) { _, i -> opts[i].second() }.show()
+    }
+
+    /** مفاتيح التدريب السحابي */
+    private fun trainDialog() {
+        fun field(label: String, v: String) = EditText(this).apply { hint = label; setText(v); setSingleLine() }
+        val hf = field("توكن Hugging Face (صلاحية Write)", prefs.getString("hf_token", "") ?: "")
+        val ku = field("اسم المستخدم في Kaggle", prefs.getString("kg_user", "") ?: "")
+        val kk = field("توكن Kaggle (API)", prefs.getString("kg_key", "") ?: "")
+        val cb = android.widget.CheckBox(this).apply {
+            text = "ضمّ محادثاتي الشخصية في التدريب (بتتبعت لـ Hugging Face وKaggle)"; isChecked = prefs.getBoolean("train_convo", false)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(40, 20, 40, 0)
+            addView(hf); addView(ku); addView(kk); addView(cb)
+        }
+        AlertDialog.Builder(this).setTitle("التدريب السحابي").setView(box)
+            .setPositiveButton("حفظ") { _, _ ->
+                prefs.edit().putString("hf_token", hf.text.toString().trim()).putString("kg_user", ku.text.toString().trim())
+                    .putString("kg_key", kk.text.toString().trim()).putBoolean("train_convo", cb.isChecked).apply()
+                Toast.makeText(this, "اتحفظ", Toast.LENGTH_SHORT).show()
             }
-        }.show()
+            .setNeutralButton("صفحة توكن HF") { _, _ -> go(Intent(Intent.ACTION_VIEW, Uri.parse("https://huggingface.co/settings/tokens"))) }
+            .setNegativeButton("صفحة Kaggle") { _, _ -> go(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.kaggle.com/settings"))) }
+            .show()
     }
 
     private fun askCount(f: (Int) -> Unit) {
@@ -350,6 +401,29 @@ class MainActivity : Activity() {
                 if (st != null) logLine("✅ خلصت: سأل ${st.asked}، كان عارف ${st.known}، اتحسّن ${st.improved}، اتعلّم ${st.taught}، فشل ${st.failed}")
                 refreshLearn()
             }
+        }.start()
+    }
+
+    /** بيكتب zill_train.jsonl في مجلد التنزيلات عشان تدرّب بيه النموذج على الكمبيوتر أو Colab */
+    private fun exportTraining() {
+        Thread {
+            val sys = localSys("صاحبي")
+            try {
+                val name = "zill_train.jsonl"
+                val w: java.io.OutputStream
+                if (android.os.Build.VERSION.SDK_INT >= 29) {
+                    val cv = android.content.ContentValues().apply {
+                        put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name)
+                        put(android.provider.MediaStore.Downloads.MIME_TYPE, "application/json")
+                    }
+                    val uri = contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)!!
+                    w = contentResolver.openOutputStream(uri, "wt")!!
+                } else {
+                    w = java.io.FileOutputStream(java.io.File(getExternalFilesDir(null), name))
+                }
+                val n = w.bufferedWriter(Charsets.UTF_8).use { Know.of(this).exportJsonl(sys, it, prefs.getBoolean("train_convo", false)) + CmdGen.export(this, sys, it) }
+                runOnUiThread { logLine("📤 اتصدّر $n مثال في $name (مجلد التنزيلات). كمّل بملف train/README.md") }
+            } catch (e: Exception) { runOnUiThread { logLine("⚠ التصدير فشل: ${e.message}") } }
         }.start()
     }
 
@@ -746,16 +820,22 @@ class MainActivity : Activity() {
         val u = field("رابط الـ API", prefs.getString("api_url", DEF_URL) ?: DEF_URL)
         val k = field("المفتاح (API key)", prefs.getString("api_key", "") ?: "")
         val m = field("اسم النموذج", prefs.getString("api_model", DEF_MODEL) ?: DEF_MODEL)
+        val extra = EditText(this).apply {
+            hint = "مزوّدين إضافيين (سطر لكل واحد): اسم|رابط|مفتاح|نموذج"
+            setText(prefs.getString("providers_txt", "") ?: "")
+            minLines = 3; textSize = 12f
+        }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(40, 20, 40, 0)
-            addView(u); addView(k); addView(m)
+            addView(u); addView(k); addView(m); addView(extra)
         }
         AlertDialog.Builder(this).setTitle("الذكاء (محادثة طبيعية)").setView(box)
             .setPositiveButton("حفظ") { _, _ ->
                 prefs.edit().putString("api_url", u.text.toString().trim())
                     .putString("api_key", k.text.toString().trim())
-                    .putString("api_model", m.text.toString().trim()).apply()
+                    .putString("api_model", m.text.toString().trim())
+                    .putString("providers_txt", extra.text.toString().trim()).apply()
                 Toast.makeText(this, "اتحفظ", Toast.LENGTH_SHORT).show()
             }
             .setNeutralButton("صفحة المفتاح") { _, _ ->

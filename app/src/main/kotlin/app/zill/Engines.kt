@@ -9,6 +9,11 @@ import java.io.File
 const val DEF_MODEL_URL =
     "https://huggingface.co/litert-community/Qwen2.5-0.5B-Instruct/resolve/main/Qwen2.5-0.5B-Instruct_multi-prefill-seq_q8_ekv1280.task"
 
+/** نفس التعليمات بتتستخدم في التدريب (Know.exportJsonl) وفي التشغيل، عشان النموذج يتعلم الصيغة اللي هيتسأل بيها */
+fun localSys(name: String): String = "أنت ظل، مساعد صوتي مصري ودود بيكلم $name. اتكلم بالعامية المصرية البسيطة بس، " +
+    "ممنوع الفصحى وممنوع أي لغة تانية. جاوب على اللي اتسأل بالظبط في جملة أو اتنين قصار. لو مش فاهم اسأل سؤال قصير. متألفش معلومات. " +
+    "لو عايز تنفيذ حاجة على التليفون (منبه، تايمر، فتح تطبيق، اتصال، بحث، رسالة) رد بسطر واحد بس: CMD: ثم الأمر."
+
 const val BIG_MODEL_URL =
     "https://huggingface.co/litert-community/Qwen2.5-1.5B-Instruct/resolve/main/Qwen2.5-1.5B-Instruct_multi-prefill-seq_q8_ekv1280.task"
 
@@ -74,6 +79,22 @@ object LocalLlm {
         if (installed(ctx)) "مركّب (${sizeMb(ctx)} ميجا)" else "مش مركّب"
 }
 
+/** الأوفلاين: النموذج اللي ظل درّب نفسه لو موجود، وإلا نموذج Qwen العادي */
+class LocalPick(private val ctx: Context, private val user: () -> String) : Engine {
+    private val base = LocalEngine(ctx, user)
+    private val trained = TrainedEngine(ctx, user)
+    override fun enabled(): Boolean = trained.enabled() || base.enabled()
+    override fun ask(text: String): String {
+        if (trained.enabled()) {
+            try {
+                val a = trained.ask(text)
+                if (a.length in 2..500) { Bus.lastEngine = "أوفلاين (متدرّب)"; return a }
+            } catch (t: Throwable) { if (!base.enabled()) throw t }
+        }
+        return base.ask(text)
+    }
+}
+
 /** المحرك الأوفلاين: نموذج Qwen2.5 (أو أي نموذج .task) شغال على المعالج بدون نت */
 class LocalEngine(private val ctx: Context, private val user: () -> String) : Engine {
     private val hist = ArrayList<Pair<String, String>>()
@@ -83,10 +104,7 @@ class LocalEngine(private val ctx: Context, private val user: () -> String) : En
     private fun clip(s: String, n: Int) = if (s.length <= n) s else s.take(n)
 
     private fun prompt(text: String, strict: Boolean): String {
-        val sys = "أنت ظل، مساعد صوتي مصري ودود بيكلم ${user()}. اتكلم بالعامية المصرية البسيطة بس، " +
-            "ممنوع الفصحى وممنوع أي لغة تانية. جاوب على اللي اتسأل بالظبط في جملة أو اتنين قصار. " +
-            "لو مش فاهم اسأل سؤال قصير. متألفش معلومات." +
-            (if (strict) " رد بجملة واحدة قصيرة بس." else "")
+        val sys = localSys(user()) + (if (strict) " رد بجملة واحدة قصيرة بس." else "")
         val shots = Bank.shots(text, 3)
         val q = clip(text, 300)
         val h = ArrayList(hist.takeLast(4))
@@ -152,23 +170,40 @@ class LocalEngine(private val ctx: Context, private val user: () -> String) : En
  * بيختار المحرك: "auto" = أونلاين لو المفتاح موجود (أدق) وإلا أوفلاين، "local" = أوفلاين أولا، "online" = أونلاين أولا.
  * ولو الأول فشل بيجرّب التاني.
  */
-class Router(private val local: Engine, private val online: Engine, private val mode: () -> String) : Engine {
-    override fun enabled(): Boolean = local.enabled() || online.enabled()
+class Router(private val ctx: Context, private val local: Engine, private val online: Engine, private val mode: () -> String) : Engine {
+    override fun enabled(): Boolean = local.enabled() || online.enabled() || Council.providers(ctx).isNotEmpty()
+
+    /** ظل ما بيقولش "معرفش" غير بعد ما يسأل كل المزوّدين المتاحين */
+    private fun council(text: String): String? {
+        val k = Know.of(ctx)
+        val (a, who) = Council.ask(ctx, Council.SYS, text)
+        val clean = a.replace(Regex("[*#`_>]"), "").replace(Regex("\\s+"), " ").trim()
+        if (Council.looksUnknown(clean)) return null
+        Bus.lastEngine = "مجلس ($who)"
+        if (Council.storable(text)) k.addLearned(text, clean, "council")
+        return clean
+    }
 
     override fun ask(text: String): String {
         val m = mode()
         val onlineFirst = m == "online" || (m == "auto" && online.enabled())
         val order = if (onlineFirst) listOf(online, local) else listOf(local, online)
         var last: Throwable? = null
+        var weak: String? = null
         for (e in order) {
             if (!e.enabled()) continue
             try {
                 val a = e.ask(text)
+                if (Council.looksUnknown(a)) { weak = a; continue }   // ما يعرفش؟ كمّل للي بعده
                 Bus.lastEngine = if (e === online) "أونلاين" else "أوفلاين"
                 return a
             } catch (t: Throwable) { last = t }
         }
-        throw RuntimeException(last?.message ?: last?.javaClass?.simpleName ?: "مفيش محرك ذكاء شغال")
+        // المحركات الأساسية فشلت أو قالت "معرفش": اسأل باقي المزوّدين
+        try { council(text)?.let { return it } } catch (t: Throwable) { last = t }
+        weak?.let { return it }
+        if (last != null) return Council.explain(last, local.enabled())
+        return Council.explain(Council.Fail(Council.Kind.NO_KEY, "مفيش محرك"), local.enabled())
     }
 }
 
@@ -202,5 +237,5 @@ object Engines {
         cfg: () -> Triple<String, String, String>,
         user: () -> String,
         mode: () -> String
-    ): Engine = Router(LocalEngine(ctx, user), Brain(cfg, user), mode)
+    ): Engine = Router(ctx.applicationContext, LocalPick(ctx.applicationContext, user), Brain(cfg, user), mode)
 }
