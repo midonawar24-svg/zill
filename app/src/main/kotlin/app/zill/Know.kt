@@ -177,7 +177,7 @@ class Know private constructor(ctx: Context) : SQLiteOpenHelper(ctx.applicationC
             for ((id, q, qa) in rows) {
                 val a = LearnGuard.clean(qa.first)
                 if (a.isEmpty() || LearnGuard.reject(q, a) != null) { db.delete("learned", "id=?", arrayOf(id.toString())); dropped++ }
-                else { db.execSQL("UPDATE learned SET a=? WHERE id=?", arrayOf(a, id)); kept++ }
+                else { db.execSQL("UPDATE learned SET a=? WHERE id=?", arrayOf<Any>(a, id)); kept++ }
             }
             cache = null
             prefs.edit().putBoolean("learn_guard_v1", true).apply()
