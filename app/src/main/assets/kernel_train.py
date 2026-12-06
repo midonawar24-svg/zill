@@ -43,8 +43,13 @@ from transformers import (AutoModelForCausalLM, AutoTokenizer, Trainer, Training
 BASE = os.environ["BASE"]
 path = hf_hub_download(os.environ["DATA_REPO"], "train.jsonl", repo_type="dataset", token=os.environ["HF_TOKEN"])
 tok = AutoTokenizer.from_pretrained(BASE)
+big = ("1.5B" in BASE) or ("3B" in BASE)
 model = AutoModelForCausalLM.from_pretrained(BASE).float()      # float32 + fp16 autocast (T4 مفيهوش bf16)
-model = get_peft_model(model, LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, target_modules="all-linear", task_type="CAUSAL_LM"))
+if big:                                                         # النموذج الكبير: نوفّر ذاكرة الـ GPU
+    model.config.use_cache = False
+    model.gradient_checkpointing_enable()
+    model.enable_input_require_grads()
+model = get_peft_model(model, LoraConfig(r=(32 if big else 16), lora_alpha=(64 if big else 32), lora_dropout=0.05, target_modules="all-linear", task_type="CAUSAL_LM"))
 
 def enc(ex):
     m = ex["messages"]
@@ -59,8 +64,9 @@ sp = ds.train_test_split(test_size=0.05, seed=1)
 tr = sp["train"].map(enc, remove_columns=sp["train"].column_names)
 ev = sp["test"].map(enc, remove_columns=sp["test"].column_names)
 
-args = TrainingArguments(output_dir="/kaggle/working/lora", num_train_epochs=2, per_device_train_batch_size=8,
-                         gradient_accumulation_steps=2, learning_rate=2e-4, lr_scheduler_type="cosine",
+args = TrainingArguments(output_dir="/kaggle/working/lora", num_train_epochs=(3 if len(tr) < 6000 else 2),
+                         per_device_train_batch_size=(2 if big else 8),
+                         gradient_accumulation_steps=(8 if big else 2), learning_rate=(1e-4 if big else 2e-4), lr_scheduler_type="cosine",
                          warmup_ratio=0.03, logging_steps=20, save_strategy="no", fp16=True, report_to=[])
 t = Trainer(model=model, args=args, train_dataset=tr, eval_dataset=ev,
             data_collator=DataCollatorForSeq2Seq(tok, padding=True, label_pad_token_id=-100))

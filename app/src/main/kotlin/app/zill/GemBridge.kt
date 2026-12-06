@@ -26,7 +26,14 @@ object GemBridge {
     class Tgt(val name: String, val launchPkg: String, val pkgs: Set<String>)
     val GEMINI = Tgt("جيميناي", PKG, PKGS)
     val CHATGPT = Tgt("شات جي بي تي", "com.openai.chatgpt", setOf("com.openai.chatgpt"))
+    val CLAUDE = Tgt("كلود", "com.anthropic.claude", setOf("com.anthropic.claude"))
     @Volatile var cur: Tgt = GEMINI
+
+    /** كل التطبيقات اللي ظل بيعرف يكلّمها */
+    val ALL = listOf(GEMINI, CHATGPT, CLAUDE)
+    fun anyInstalled(ctx: Context): Boolean = ALL.any { installed(ctx, it) }
+    /** اسم المصدر اللي بيتسجل في الذاكرة */
+    fun srcOf(t: Tgt): String = when { t === CHATGPT -> "chatgpt-app"; t === CLAUDE -> "claude-app"; else -> "gemini-app" }
     @Volatile private var limited = false
 
     /** التطبيق قال إن الفترة المجانية خلصت */
@@ -36,7 +43,7 @@ object GemBridge {
         "حد الاستخدام", "وصلت للحد", "وصلت إلى الحد", "وصلت الى الحد"
     )
     private val uiWords = setOf("copy", "share", "like", "dislike", "regenerate", "read aloud", "good response", "bad response",
-        "نسخ", "مشاركة", "chatgpt", "gemini", "جيميناي")
+        "نسخ", "مشاركة", "chatgpt", "gemini", "claude", "كلود", "جيميناي")
 
     /** بيتحط من AutoSend لما الخدمة تشتغل */
     @Volatile var svc: AccessibilityService? = null

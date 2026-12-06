@@ -44,7 +44,7 @@ class Know private constructor(ctx: Context) : SQLiteOpenHelper(ctx.applicationC
         } catch (e: Exception) {}
         gap(q, "اتصحح")
     }
-    private val GUARDED = setOf("gemini-app", "chatgpt-app", "council")
+    private val GUARDED = setOf("gemini-app", "chatgpt-app", "claude-app", "council")
 
     private var cache: List<L>? = null
     private var index: HashMap<String, ArrayList<Int>> = HashMap()
@@ -171,7 +171,7 @@ class Know private constructor(ctx: Context) : SQLiteOpenHelper(ctx.applicationC
         try {
             val db = writableDatabase
             val rows = ArrayList<Triple<Long, String, Pair<String, String>>>()
-            db.rawQuery("SELECT id,q,a,src FROM learned WHERE src IN ('gemini-app','chatgpt-app','council')", null).use {
+            db.rawQuery("SELECT id,q,a,src FROM learned WHERE src IN ('gemini-app','chatgpt-app','claude-app','council')", null).use {
                 while (it.moveToNext()) rows.add(Triple(it.getLong(0), it.getString(1), Pair(it.getString(2), it.getString(3))))
             }
             for ((id, q, qa) in rows) {
@@ -277,10 +277,11 @@ class Know private constructor(ctx: Context) : SQLiteOpenHelper(ctx.applicationC
         val t = count("SELECT COUNT(*) FROM learned WHERE src='teacher'")
         val ga = count("SELECT COUNT(*) FROM learned WHERE src='gemini-app'")
         val cg = count("SELECT COUNT(*) FROM learned WHERE src='chatgpt-app'")
+        val cl = count("SELECT COUNT(*) FROM learned WHERE src='claude-app'")
         val co = count("SELECT COUNT(*) FROM learned WHERE src='council'")
         val go = count("SELECT COUNT(*) FROM gaps WHERE resolved=0")
         val gr = count("SELECT COUNT(*) FROM gaps WHERE resolved=1")
-        return "محادثات محفوظة: $convo\nإجابات متعلّمة: $ln (منك: $u، من المعلم: $t، من تطبيق جيميناي: $ga، من شات جي بي تي: $cg، من المجلس: $co)\n" +
+        return "محادثات محفوظة: $convo\nإجابات متعلّمة: $ln (منك: $u، من المعلم: $t، من تطبيق جيميناي: $ga، من شات جي بي تي: $cg، من كلود: $cl، من المجلس: $co)\n" +
             "حاجات ما عرفش يرد عليها: $go (اتحلّت: $gr)"
     }
 
@@ -321,7 +322,7 @@ class Know private constructor(ctx: Context) : SQLiteOpenHelper(ctx.applicationC
         try {
             readableDatabase.rawQuery("SELECT q, a, src FROM learned ORDER BY id DESC LIMIT 40", null).use { c ->
                 while (c.moveToNext()) {
-                    val s = when (c.getString(2)) { "user" -> "منك"; "teacher" -> "المعلم"; "gemini-app" -> "تطبيق جيميناي"; "chatgpt-app" -> "شات جي بي تي"; "council" -> "المجلس"; else -> c.getString(2) }
+                    val s = when (c.getString(2)) { "user" -> "منك"; "teacher" -> "المعلم"; "gemini-app" -> "تطبيق جيميناي"; "chatgpt-app" -> "شات جي بي تي"; "claude-app" -> "كلود"; "council" -> "المجلس"; else -> c.getString(2) }
                     sb.append("  - \"").append(c.getString(0)).append("\" ← \"").append(c.getString(1)).append("\" [").append(s).append("]\n")
                 }
             }

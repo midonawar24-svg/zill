@@ -65,8 +65,11 @@ object Lang {
         if (has(t, "ليه", "لماذا", "ليش", "سبب")) return QType.REASON
         if (has(t, "ازاي", "كيف", "طريقه")) return QType.HOW
         if (has(t, "كام", "كم", "عدد", "مسافه") || f.contains("قد ايه")) return QType.NUMBER
-        if (has(t, "هل") || has(t, "ينفع", "ممكن", "بتعرف", "عندك", "تقدر", "ينفعش")) return QType.YESNO
-        if (has(t, "ايه", "اي", "ما", "ماذا", "انهي", "اني") || q.contains("؟") || q.contains("?")) return QType.OTHER
+        // علامات السؤال المبهمة ("ممكن/تقدر/اي/ايه") بتتعدّ بس لو في أول الجملة، لأنها في وسط الكلام الطويل عادية
+        val head = toks.take(3).toSet()
+        val head2 = toks.take(2).toSet()
+        if (has(t, "هل") || has(head, "ينفع", "ممكن", "بتعرف", "عندك", "تقدر", "ينفعش")) return QType.YESNO
+        if (has(head, "ايه", "ماذا", "انهي", "اني") || has(head2, "اي") || q.contains("؟") || q.contains("?")) return QType.OTHER
         return null
     }
 
@@ -108,7 +111,9 @@ object Lang {
         "ارفع", "وطي", "دور", "دورلي", "ابحث", "سجل", "اكتب", "اكتبلي", "اقرا", "افتكر", "فكرني", "ذكرني", "روح", "حط", "اطفي", "نور", "زود", "قلل",
         "اختار", "اختارلي", "احسب", "علمني", "فهمني", "اشرحلي", "ساعدني", "جيبلي", "جيب", "خلي", "خليك", "سكت", "اسكت", "كمل", "وقف", "ارجع", "امسح", "احذف", "صور", "غير", "غيرلي"
     )
-    private val polite = setOf("ممكن", "لو", "سمحت", "يلا", "طب", "بقي", "ياظل", "ظل", "يا", "بالله", "عليك", "تقدر", "ينفع")
+    private val polite = setOf("ممكن", "لو", "سمحت", "يلا", "طب", "بقي", "ياظل", "ظل", "يا", "بالله", "عليك", "تقدر", "ينفع",
+        "ماشي", "تمام", "اوكي", "اوك", "طيب", "حاضر", "صاحبي", "معلم", "باشا", "عم", "غالي", "حبيبي", "برنس", "كبير", "انا", "بس")
+    private val desire = setOf("عايز", "عاوز", "نفسي", "محتاج", "عايزك", "عاوزك", "عايزه", "عاوزه")
 
     /** "تفتحلي" -> افتح */
     private fun politeVerb(t: String): Boolean {
@@ -126,14 +131,20 @@ object Lang {
         if (toks.isEmpty()) return Kind.STATEMENT
         val first = toks.firstOrNull { it !in polite } ?: toks[0]
         if (toks.any { it in thanks }) return Kind.THANKS
+        // "لو ..." شرط مش أمر (إلا "لو سمحت")
+        val li = toks.take(3).indexOf("لو")
+        if (li >= 0 && toks.getOrNull(li + 1) != "سمحت") return Kind.STATEMENT
         if (polite.contains(toks[0]) && toks[0] in setOf("ممكن", "تقدر", "ينفع", "لو", "هتقدر") && toks.drop(1).take(2).any { politeVerb(it) }) return Kind.COMMAND
         if (qtype(s) != null && first !in imperative) return Kind.QUESTION
         if (first in imperative) return Kind.COMMAND
         if (toks.size <= 4 && toks.any { it in greet }) return Kind.GREETING
         if (toks.any { it in feel }) return Kind.VENT
-        if (first == "عايز" || first == "عاوز" || first == "نفسي" || first == "محتاج") return Kind.COMMAND
+        if (first in desire) return Kind.COMMAND
         return Kind.STATEMENT
     }
+
+    /** كلام طويل (فيه 7 كلمات محتوى أو أكتر): مشروع أو شرح، مش جملة حوار */
+    fun isLong(s: String): Boolean = keys(s).size >= 7
 
     // ---------------- استخراج خانات الأمر ----------------
     private val needsObj = setOf("افتح", "اقفل", "شغل", "شغللي", "وقف", "اتصل", "كلم", "كلمني", "ابعت", "ابعتلي", "ارسل", "دور", "دورلي", "ابحث", "اكتب", "اكتبلي", "اقرا", "ذكرني", "فكرني", "افتكر", "سجل", "اطفي", "امسح", "احذف")

@@ -278,7 +278,7 @@ class MainActivity : Activity() {
     // ===== التعلّم من المعلم + التقرير =====
     private var lastLearnLog = ""
     private var pollUntil = 0L
-    private val mindN by lazy { MindExport.count() }
+    private val mindN by lazy { MindExport.count() + BigCorpus.count() }
     private fun startPoll() { pollUntil = System.currentTimeMillis() + 25_000L; h.removeCallbacks(learnPoll); h.post(learnPoll) }
     private val learnPoll: Runnable = object : Runnable {
         override fun run() {
@@ -293,7 +293,7 @@ class MainActivity : Activity() {
         val cfg = Engines.cfgOf(prefs)
         learnStats.text = Know.of(this).stats() + "\n" +
             "أمثلة التدريب الجاهزة: ${Know.of(this).learnedCount() + CmdGen.count(this) + mindN} (الحد الأدنى ${CloudTrainer.MIN_EXAMPLES})\n" +
-            (if (cfg.second.isNotBlank()) "المعلم: ${cfg.third}" else if (GemBridge.installed(this) || GemBridge.installed(this, GemBridge.CHATGPT)) "المعلم: جيميناي وشات جي بي تي (من غير مفتاح)" else "⚠ لا جيميناي ولا شات جي بي تي متسطّبين")
+            (if (cfg.second.isNotBlank()) "المعلم: ${cfg.third}" else if (GemBridge.anyInstalled(this)) "المعلم: " + GemBridge.ALL.filter { GemBridge.installed(this, it) }.joinToString(" و") { it.name } + " (من غير مفتاح)" else "⚠ لا جيميناي ولا شات جي بي تي ولا كلود متسطّبين")
     }
 
     private fun logLine(s: String) {
@@ -341,14 +341,22 @@ class MainActivity : Activity() {
         val cb = android.widget.CheckBox(this).apply {
             text = "ضمّ محادثاتي الشخصية في التدريب (بتتبعت لـ Hugging Face وKaggle)"; isChecked = prefs.getBoolean("train_convo", false)
         }
+        val curBase = CloudTrainer.base(prefs)
+        val rg = android.widget.RadioGroup(this)
+        CloudTrainer.BASES.forEachIndexed { i, b ->
+            rg.addView(android.widget.RadioButton(this).apply { id = 7000 + i; text = b.second; isChecked = (b.first == curBase) })
+        }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(40, 20, 40, 0)
+            addView(TextView(this@MainActivity).apply { text = "حجم النموذج اللي هيتدرّب:" })
+            addView(rg)
             addView(hf); addView(ku); addView(kk); addView(cb)
         }
         AlertDialog.Builder(this).setTitle("التدريب السحابي").setView(box)
             .setPositiveButton("حفظ") { _, _ ->
                 prefs.edit().putString("hf_token", hf.text.toString().trim()).putString("kg_user", ku.text.toString().trim())
-                    .putString("kg_key", kk.text.toString().trim()).putBoolean("train_convo", cb.isChecked).apply()
+                    .putString("kg_key", kk.text.toString().trim()).putBoolean("train_convo", cb.isChecked)
+                    .putString("train_base", CloudTrainer.BASES[(0 until CloudTrainer.BASES.size).firstOrNull { rg.checkedRadioButtonId == 7000 + it } ?: 1].first).apply()
                 Toast.makeText(this, "اتحفظ", Toast.LENGTH_SHORT).show()
             }
             .setNeutralButton("صفحة توكن HF") { _, _ -> go(Intent(Intent.ACTION_VIEW, Uri.parse("https://huggingface.co/settings/tokens"))) }
@@ -362,7 +370,7 @@ class MainActivity : Activity() {
     }
 
     private fun startViaApp() {
-        if (!GemBridge.installed(this) && !GemBridge.installed(this, GemBridge.CHATGPT)) { Toast.makeText(this, "لازم جيميناي أو شات جي بي تي يكونوا متسطّبين", Toast.LENGTH_LONG).show(); return }
+        if (!GemBridge.anyInstalled(this)) { Toast.makeText(this, "لازم جيميناي أو شات جي بي تي أو كلود يكونوا متسطّبين", Toast.LENGTH_LONG).show(); return }
         if (!GemBridge.serviceOn(this)) {
             Toast.makeText(this, "فعّل «ظل - إرسال الرسائل» من إمكانية الوصول الأول", Toast.LENGTH_LONG).show()
             go(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -541,6 +549,19 @@ class MainActivity : Activity() {
             .setNegativeButton("لأ") { _, _ -> addBubble("تمام، لغيتها", false) }.show()
     }
 
+    /** ظل ما يعرفش: يسأل جيميناي وشات جي بي تي (تطبيقاتهم) وبعدين يرد، ولو فشل يقولك السبب */
+    private fun resolveAsync(q: String) {
+        val typing = addBubble("ثواني، بسأل جيميناي وشات جي بي تي...", false, false)
+        Thread {
+            val r = try { Resolver.resolve(this, q, mind) } catch (e: Exception) { Res("حصلت مشكلة وأنا بسأل التطبيقات: ${e.message ?: e.javaClass.simpleName}") }
+            runOnUiThread {
+                typing.text = r.say
+                persist(r.say, false)
+                scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+            }
+        }.start()
+    }
+
     private fun showRes(r: Res) {
         addBubble(r.say, false)
         if (r.followUp != null) { pendingFollow = r.followUp; return }
@@ -548,24 +569,28 @@ class MainActivity : Activity() {
     }
 
     private fun sendChat() {
-        val t = input.text.toString().trim()
-        if (t.isEmpty()) return
+        val t0 = input.text.toString().trim()
+        if (t0.isEmpty()) return
         input.setText("")
-        addBubble(t, true)
+        addBubble(t0, true)
         val pf = pendingFollow
         if (pf != null) {
             pendingFollow = null
-            val low = Ar.norm(t)
-            val rr = if (low in setOf("لا", "الغي", "بلاش", "كنسل")) null else try { pf(t) } catch (e: Exception) { null }
+            val low = Ar.norm(t0)
+            val rr = if (low in setOf("لا", "الغي", "بلاش", "كنسل")) null else try { pf(t0) } catch (e: Exception) { null }
             if (rr != null) showRes(rr) else addBubble("تمام، لغيتها", false)
             return
         }
         cmds.chatOff = true
+        val t = mind.completeSlot(listOf(t0))?.get(0) ?: t0
         val res = try { cmds.runOrNull(listOf(t)) } catch (e: Exception) { Res("حصلت مشكلة: ${e.javaClass.simpleName}") }
         if (res != null) { showRes(res); return }
         val mr = mind.respond(t)
         if (mr != null) { showRes(mr); return }
-        if (!engine.enabled()) { showRes(mind.unknown(t)); return }
+        if (!engine.enabled()) {
+            if (Resolver.eligible(this, t)) { resolveAsync(t); return }
+            showRes(mind.unknown(t)); return
+        }
         val typing = addBubble("...", false, false)
         Thread {
             val ans = try { engine.ask(t) } catch (e: Exception) { "مش قادر أوصل للذكاء: ${e.message ?: e.javaClass.simpleName}" }
@@ -612,7 +637,8 @@ class MainActivity : Activity() {
             "التحديثات (${if (prefs.getBoolean("auto_update", true)) "تلقائي" else "يدوي"})",
             "مدة بقاء الميكروفون شغال (${prefs.getInt("session_sec", 60) / 60} دقيقة)",
             "التعرف على الكلام (أوفلاين / المحرك)",
-            "الإرسال التلقائي على واتساب (إمكانية الوصول)"
+            "الإرسال التلقائي على واتساب (إمكانية الوصول)",
+            "اسأل جيميناي وشات جي بي تي لما معرفش (${if (Resolver.enabled(this)) "شغّال" else "موقّف"})"
         )
         AlertDialog.Builder(this).setTitle("الإعدادات").setItems(items) { _, i ->
             when (i) {
@@ -634,6 +660,11 @@ class MainActivity : Activity() {
                 15 -> {
                     Toast.makeText(this, "افتح «ظل - إرسال الرسائل» وشغّله، عشان زر الإرسال يتضغط لوحده", Toast.LENGTH_LONG).show()
                     go(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                }
+                16 -> {
+                    val on = !Resolver.enabled(this)
+                    Resolver.setEnabled(this, on)
+                    Toast.makeText(this, if (on) "هسأل جيميناي وشات جي بي تي لما معرفش (أسئلتك بتتبعت لتطبيقاتهم)" else "وقفت السؤال التلقائي", Toast.LENGTH_LONG).show()
                 }
             }
         }.show()

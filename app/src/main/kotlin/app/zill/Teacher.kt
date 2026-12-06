@@ -256,8 +256,8 @@ object Teacher {
         val asked = HashSet<String>()
         class Q(val q: String, val gen: Int) { var tries = 0 }
         val pool = ArrayDeque<Q>()
-        val engines = listOf(GemBridge.GEMINI, GemBridge.CHATGPT).filter { GemBridge.installed(ctx, it) }
-        if (engines.isEmpty()) { log("⚠ لا جيميناي ولا شات جي بي تي متسطّبين"); return st }
+        val engines = GemBridge.ALL.filter { GemBridge.installed(ctx, it) }
+        if (engines.isEmpty()) { log("⚠ لا جيميناي ولا شات جي بي تي ولا كلود متسطّبين"); return st }
         val blocked = LongArray(engines.size)
         val lastUsed = LongArray(engines.size)
         val failsE = IntArray(engines.size)
@@ -358,7 +358,7 @@ object Teacher {
                 item.tries++
                 if (item.tries < 3) pool.addFirst(item)
             } else {
-                if (k.addLearned(item.q, ans, if (engines[e] === GemBridge.CHATGPT) "chatgpt-app" else "gemini-app")) {
+                if (k.addLearned(item.q, ans, GemBridge.srcOf(engines[e]))) {
                     st.taught++
                     log("🎓 ${engines[e].name}: ${fmt(ans)}")
                 } else log("🚫 ما حفظتش (${k.lastRejected}): ${item.q}")

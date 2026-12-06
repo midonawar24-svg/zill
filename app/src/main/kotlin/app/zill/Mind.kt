@@ -197,6 +197,20 @@ class Mind(private val ctx: Context, private val nameOf: () -> String) {
         "اوي", "قوي", "خالص", "جدا", "نهارده", "دلوقتي", "شويه", "كتير", "برضه", "اووي"
     )
 
+    /** مطابقة بوزن الكلمة (كلمة نادرة = وزن أكبر)، بتتبني مرة واحدة من نفس مواد Lore */
+    private val matcher: Matcher by lazy {
+        val m = Matcher { s -> Lang.tokens(s).map { Lang.stem(it) } }
+        Lore.corpus.forEachIndexed { i, t -> for (p in t.second.split("|")) m.add(i, p) }
+        m.build()
+        m
+    }
+    private var prevKeys: List<String> = emptyList()
+    private val composer = Composer()
+    /** فهم المعنى المنظّم: بيخزّن اللي بتحكيه كحقائق (مين عمل إيه امتى فين) وبيجاوب منها */
+    private val meaning: Meaning by lazy {
+        Meaning({ sp.getString("mind_kb", "") ?: "" }, { sp.edit().putString("mind_kb", it).apply() })
+    }
+
     private val items: List<Item> by lazy {
         Lore.corpus.map { t -> Item(t.first, t.third.split("|"), t.second.split("|").map { toks(it) }) }
     }
@@ -358,7 +372,27 @@ class Mind(private val ctx: Context, private val nameOf: () -> String) {
     }
 
     // ---------- الواجهة ----------
+    /** لو ظل سأل عن خانة ناقصة وانت جاوبت: بنركّب الأمر الكامل ونرجّعه علشان يتنفّذ */
+    fun completeSlot(list: List<String>): List<String>? {
+        if (pend != "slot" || System.currentTimeMillis() - pendAt > 60_000L || list.isEmpty()) return null
+        val base = pendData
+        pend = ""
+        if (isNo(Ar.norm(list[0])) && list[0].split(" ").size <= 2) return null
+        return list.map { base + " " + it }
+    }
+
     fun respond(raw: String): Res? {
+        val r = core(raw)
+        val keys = Lang.keys(raw)
+        if (r != null) { if (keys.isNotEmpty()) prevKeys = keys; return r }
+        // "ليه؟" "وازاي؟" ... بنكمّلها من موضوع الجملة اللي فاتت
+        val ex = Follow.expand(raw, prevKeys)
+        if (ex != null) { val r2 = core(ex); if (r2 != null) return r2 }
+        if (keys.isNotEmpty()) prevKeys = keys
+        return null
+    }
+
+    private fun core(raw: String): Res? {
         val rt = raw.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
         val nt = rt.map { Ar.norm(it) }
         val n = nt.joinToString(" ").trim()
@@ -371,10 +405,16 @@ class Mind(private val ctx: Context, private val nameOf: () -> String) {
             pend = ""
         }
         feedback(rt)?.let { return it }
+        meaning.fillPending(raw)?.let { return say(it) }
         teach(rt, nt)?.let { return it }
         remember(n)?.let { return it }
         recall(n)?.let { return it }
         special(n)?.let { return it }
+        Skills.answer(n)?.let { return say(it) }
+        Policy.slotQuestion(raw)?.let { q ->
+            pend = "slot"; pendData = raw; pendAt = System.currentTimeMillis()
+            return say(q)
+        }
         val qt = toks(n)
         var bl: Pair<String, String>? = null
         var bs = 0.0
@@ -384,15 +424,12 @@ class Mind(private val ctx: Context, private val nameOf: () -> String) {
         }
         val lp = bl
         if (lp != null && bs >= 0.6) { declines = 0; lastReply = lp.second; return Res(lp.second) }
-        var best: Item? = null
-        var bsc = 0.0
-        for (item in items) for (p in item.pats) {
-            val s = score(qt, p)
-            if (s > bsc) { bsc = s; best = item }
-        }
-        val bi = best
+        val mh = matcher.best(n, 1).firstOrNull()
+        val bi: Item? = mh?.let { items[it.item] }
+        val bsc = mh?.score ?: 0.0
         // كلام عادي مطابق تماماً: قاموس ظل الجاهز أولى من اللي اتعلّمه من المعلم
-        if (bi != null && bsc >= 0.8) return reply(bi)
+        if (bi != null && bsc >= 0.75) return reply(bi)
+        meaning.answer(raw)?.let { return say(it) }
         val kb = Know.of(ctx).best(n)
         if (kb != null && kb.second >= 0.7 && !bad(kb.first)) {
             declines = 0
@@ -400,7 +437,8 @@ class Mind(private val ctx: Context, private val nameOf: () -> String) {
             return say(kb.first)
         }
         Sem.best(ctx, n)?.takeIf { !bad(it.first) }?.let { declines = 0; return say(it.first) }
-        if (bi != null && bsc >= 0.66) return reply(bi)
+        if (bi != null && bsc >= 0.6) return reply(bi)
+        meaning.absorb(raw, nameOf().ifBlank { "صاحبي" })?.let { return say(it) }
         return null
     }
 
@@ -419,25 +457,27 @@ class Mind(private val ctx: Context, private val nameOf: () -> String) {
         val kb = Know.of(ctx).best(n)
         if (kb != null && kb.second >= 0.7) return kb.first
         Sem.best(ctx, n, false)?.let { return it.first }
-        var best: Item? = null
-        var bsc = 0.0
-        for (item in items) for (p in item.pats) {
-            val s = score(qt, p)
-            if (s > bsc) { bsc = s; best = item }
-        }
-        val bi = best
-        return if (bi != null && bsc >= 0.66) bi.replies[0] else null
+        val mh = matcher.best(n, 1).firstOrNull()
+        return if (mh != null && mh.score >= 0.6) items[mh.item].replies[0] else null
+    }
+
+    /** بعد ما ظل ما لقاش إجابة (حتى من التطبيقات): بيستنى إنك انت تعلّمه */
+    fun awaitTeach(raw: String) {
+        Know.of(ctx).gap(raw, "مفهمتش")
+        pend = "teach"; pendData = raw; pendAt = System.currentTimeMillis()
     }
 
     /** لما مفيش فهم: بيسأل عشان يتعلم منك */
     fun unknown(raw: String): Res {
-        Know.of(ctx).gap(raw, "مفهمتش")
-        val n = Ar.norm(raw)
-        if (declines >= 2 || n.split(" ").size < 2) {
-            return say(pickNot(listOf("مش فاهم قصدك يا {n}، ممكن تقولها بطريقة تانية؟", "لسه ما فهمتش، وضحلي أكتر", "معلش مفهمتش، تقصد ايه؟")))
+        val nm = nameOf().ifBlank { "صاحبي" }
+        val out = composer.compose(raw, nm)
+        // الأسئلة والأوامر اللي مش عارفها: بنسجلها فجوة وبنعرض التعلّم. الكلام الطويل أو العادي بيتردّ عليه طبيعي من غير تعليم
+        if (out.offerTeach && !Lang.isLong(raw)) {
+            Know.of(ctx).gap(raw, "مفهمتش")
+            pend = "teach"; pendData = raw; pendAt = System.currentTimeMillis()
         }
-        pend = "teach"; pendData = raw; pendAt = System.currentTimeMillis()
-        return say("مش فاهم قصدك أوي. لو تحب تعلمني، قولي أرد أقول إيه على كلامك ده، أو قول بلاش")
+        lastReply = out.text
+        return Res(out.text)
     }
 
     // ---------- أمان ----------
@@ -467,6 +507,7 @@ class Mind(private val ctx: Context, private val nameOf: () -> String) {
                 pend = "riddle"; pendData = data; pendAt = System.currentTimeMillis()
                 return say("لأ، جرب تاني، أو قول استسلمت")
             }
+            "slot" -> return null
             "vent" -> return if (isNo(n) && n.split(" ").size <= 3) say("براحتك يا {n}، وأنا موجود لو احتجت تتكلم") else comfort(n, data)
             "teach" -> {
                 if (isNo(n) && n.split(" ").size <= 3) { declines++; return say("تمام يا {n}") }
@@ -562,6 +603,7 @@ class Mind(private val ctx: Context, private val nameOf: () -> String) {
                 if (rest.contains("كل") || rest.contains("اللي") || rest.contains("ذاكرتك")) {
                     sp.edit().putString("mind_facts", "").putString("mind_learned", "").apply()
                     Know.of(ctx).clearSrc("user")
+                    meaning.forgetAll()
                     return say("تمام يا {n}، مسحت كل اللي علمتهولي واللي حكيتهولي")
                 }
             } else {

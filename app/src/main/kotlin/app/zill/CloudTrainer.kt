@@ -19,7 +19,15 @@ import java.net.URL
 object CloudTrainer {
     @Volatile var running = false
     private const val HF = "https://huggingface.co"
-    const val BASE_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+    /** (النموذج الأساسي، الوصف). الأكبر أذكى بس أبطأ على التليفون وبياخد تدريب أطول. الافتراضي 1.5B */
+    val BASES = listOf(
+        "Qwen/Qwen2.5-0.5B-Instruct" to "صغير وسريع (0.5B) - تدريب حوالي ساعة",
+        "Qwen/Qwen2.5-1.5B-Instruct" to "أكبر وأذكى (1.5B) - تدريب ساعتين تقريبا، ورد أبطأ شوية على التليفون"
+    )
+    fun base(p: android.content.SharedPreferences): String {
+        val v = p.getString("train_base", BASES[1].first) ?: BASES[1].first
+        return if (BASES.any { it.first == v }) v else BASES[1].first
+    }
     const val MIN_EXAMPLES = 300
 
     private fun say(s: String) = Learner.say(s)
@@ -107,7 +115,7 @@ object CloudTrainer {
             val exT = Thread {
                 try {
                     box[0] = Know.of(app).exportJsonl(sys, sw, prefs.getBoolean("train_convo", false)) +
-                        CmdGen.export(app, sys, sw) + MindExport.write(sys, sw)
+                        CmdGen.export(app, sys, sw) + MindExport.write(sys, sw) + BigCorpus.write(sys, sw)
                 } catch (t: Throwable) { exErr = t }
             }
             exT.start(); exT.join(40_000)
@@ -141,8 +149,8 @@ object CloudTrainer {
             // 4) سكربت Kaggle
             val run = System.currentTimeMillis().toString()
             val script = app.assets.open("kernel_train.py").bufferedReader(Charsets.UTF_8).readText()
-                .replace("__HF_TOKEN__", hf).replace("__HF_USER__", hfUser).replace("__RUN_ID__", run).replace("__BASE__", BASE_MODEL)
-            say("☁ 4/6 بشغّل التدريب على Kaggle (GPU مجاني)")
+                .replace("__HF_TOKEN__", hf).replace("__HF_USER__", hfUser).replace("__RUN_ID__", run).replace("__BASE__", base(prefs))
+            say("☁ 4/6 بشغّل التدريب على Kaggle (GPU مجاني) على نموذج ${base(prefs).substringAfter('/')}")
             val body = JSONObject().put("slug", "$kgUser/zill-trainer").put("newTitle", "zill trainer").put("text", script)
                 .put("language", "python").put("kernelType", "script").put("isPrivate", true)
                 .put("enableGpu", true).put("enableInternet", true).put("machineShape", "NvidiaTeslaT4").toString()

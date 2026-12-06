@@ -588,13 +588,28 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
         lastHeard = heard
         pendingUser = heard
         cmds.chatOff = true
-        val res = cmds.runOrNull(cl)
+        val cx = mind.completeSlot(cl) ?: cl
+        val res = cmds.runOrNull(cx)
         if (res != null) { deliver(res, "«$heard»\n${res.say}"); return }
-        val mr = mind.respond(cl[0])
+        val mr = mind.respond(cx[0])
         if (mr != null) { deliver(mr, "«$heard»\n${mr.say}"); return }
-        if (brain.enabled()) { think(cl[0]); return }
-        val u = mind.unknown(cl[0])
+        if (brain.enabled()) { think(cx[0]); return }
+        if (Resolver.eligible(this, cx[0])) { resolveVoice(cx[0], heard); return }
+        val u = mind.unknown(cx[0])
         deliver(u, "«$heard»\n${u.say}")
+    }
+
+    /** ظل ما يعرفش: يسأل جيميناي وشات جي بي تي في الخلفية وبعدين يرد بصوته */
+    private fun resolveVoice(q: String, heard: String) {
+        thinking = true
+        Bus.state = 2; Bus.status = "بسأل جيميناي وشات جي بي تي..."
+        Thread {
+            val r = try { Resolver.resolve(this, q, mind) } catch (e: Exception) { Res("حصلت مشكلة وأنا بسأل التطبيقات") }
+            h.post {
+                thinking = false
+                deliver(r, "«$heard»\n${r.say}")
+            }
+        }.start()
     }
 
     private val stopWords = setOf(
