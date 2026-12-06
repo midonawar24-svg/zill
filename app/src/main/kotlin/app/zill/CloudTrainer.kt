@@ -56,6 +56,28 @@ object CloudTrainer {
     private fun kaggleAuth(user: String, key: String): String =
         if (key.startsWith("KGAT_")) "Bearer $key" else "Basic " + Base64.encodeToString("$user:$key".toByteArray(), Base64.NO_WRAP)
 
+    /** حالة الـ kernel على Kaggle (queued / running / complete / error) وسبب الفشل لو فيه */
+    private fun kaggleStatus(user: String, key: String): Pair<String, String>? = try {
+        val r = req("GET", "https://www.kaggle.com/api/v1/kernels/status?userName=$user&kernelSlug=zill-trainer",
+            mapOf("Authorization" to kaggleAuth(user, key), "Accept" to "application/json"), null, 30000)
+        if (r.first in 200..299) {
+            val o = JSONObject(r.second)
+            Pair(o.optString("status", "").lowercase(), o.optString("failureMessage", ""))
+        } else null
+    } catch (e: Exception) { null }
+
+    /** آخر سطور لوج الـ kernel */
+    private fun kaggleLog(user: String, key: String): String = try {
+        val r = req("GET", "https://www.kaggle.com/api/v1/kernels/output?userName=$user&kernelSlug=zill-trainer",
+            mapOf("Authorization" to kaggleAuth(user, key), "Accept" to "application/json"), null, 60000)
+        val raw = JSONObject(r.second).optString("log", "")
+        val txt = try {
+            val a = JSONArray(raw)
+            (0 until a.length()).joinToString("") { a.getJSONObject(it).optString("data", "") }
+        } catch (e: Exception) { raw }
+        if (txt.isBlank()) "اللوج فاضي. افتح رابط Kaggle وشوف تبويب Logs" else "آخر اللوج:\n" + txt.takeLast(1200)
+    } catch (e: Exception) { "مقدرتش أقرا اللوج. افتح رابط Kaggle وشوفه" }
+
     fun ready(ctx: Context): String? {
         val p = ctx.getSharedPreferences("zill", Context.MODE_PRIVATE)
         if ((p.getString("hf_token", "") ?: "").isBlank()) return "محتاج توكن Hugging Face (إعداد التدريب السحابي)"
@@ -138,6 +160,15 @@ object CloudTrainer {
             say("☁ 5/6 مستني التدريب والتحويل (ممكن ساعة أو أكتر). تقدر تقفل الشاشة")
             val t0 = System.currentTimeMillis()
             var tick = 0
+            var lastSt = ""
+            var kgDone = 0
+            Thread.sleep(20_000)
+            kaggleStatus(kgUser, kgKey)?.let {
+                lastSt = it.first; say("   Kaggle: ${it.first}")
+                if (it.first.contains("error") || it.first.contains("cancel")) {
+                    say("⛔ Kaggle رفض الشغل فوراً: ${it.second}\n" + kaggleLog(kgUser, kgKey)); return
+                }
+            }
             while (System.currentTimeMillis() - t0 < 4 * 3600_000L) {
                 if (Learner.stopFlag) { say("⏹ وقفت المتابعة. Kaggle ممكن يكون لسه شغال"); return }
                 Thread.sleep(60_000)
@@ -151,6 +182,16 @@ object CloudTrainer {
                     say("⛔ التدريب فشل على Kaggle:\n" + f.readText().takeLast(900)); return
                 }
                 if ("done_$run.json" in files && "zill_$run.litertlm" in files) break
+                val ks = kaggleStatus(kgUser, kgKey)
+                if (ks != null) {
+                    if (ks.first != lastSt) { lastSt = ks.first; say("   Kaggle: ${ks.first}") }
+                    if (ks.first.contains("error") || ks.first.contains("cancel")) {
+                        say("⛔ Kaggle وقّف الشغل: ${ks.first} ${ks.second}\n" + kaggleLog(kgUser, kgKey)); return
+                    }
+                    if (ks.first.contains("complete") && ++kgDone >= 3) {
+                        say("⛔ Kaggle خلّص بس مفيش نموذج اترفع على Hugging Face.\n" + kaggleLog(kgUser, kgKey)); return
+                    }
+                }
                 if (++tick % 10 == 0) say("   لسه شغال... (${(System.currentTimeMillis() - t0) / 60000} دقيقة)")
                 if (tick == 25 && files.isEmpty()) say("   بقالي 25 دقيقة من غير أي ظهور. افتح رابط Kaggle وشوف الـ log")
             }
