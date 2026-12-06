@@ -186,6 +186,8 @@ class Mind(private val ctx: Context, private val nameOf: () -> String) {
     private var lastReply = ""
     private var lastRaw = ""
     private var declines = 0
+    private var lastKb = ""
+    private var lastKbAt = 0L
     private val lastIdx = HashMap<String, Int>()
 
     private val soft = setOf(
@@ -269,6 +271,24 @@ class Mind(private val ctx: Context, private val nameOf: () -> String) {
         return s
     }
 
+    /** "غلط" / "صح" بعد رد جاي من الذاكرة المتعلمة: بنصحح أو بنثبّت */
+    private fun feedback(rt: List<String>): Res? {
+        if (lastKb.isEmpty() || System.currentTimeMillis() - lastKbAt > 120_000L) return null
+        val t = Lang.tokens(rt.joinToString(" ")).joinToString(" ")
+        val bad = listOf("غلط", "لا غلط", "ده غلط", "مش صح", "غلطان", "الاجابه غلط", "لا مش كده", "مش كده")
+        val good = listOf("صح", "برافو", "احسنت", "ممتاز", "كلامك صح", "ايوه صح", "تمام كده", "شاطر")
+        val k = Know.of(ctx)
+        if (bad.any { t == it }) {
+            k.refute(lastKb); lastKb = ""
+            return Res("تمام، مسحتها. قولي الصح وأنا هحفظه: اكتب «لما اقول ... قول ...»")
+        }
+        if (good.any { t == it }) {
+            k.confirm(lastKb); lastKb = ""
+            return Res("حلو، ثبّتها عندي")
+        }
+        return null
+    }
+
     private fun say(s: String): Res {
         val t = fmt(s)
         lastReply = t
@@ -347,6 +367,7 @@ class Mind(private val ctx: Context, private val nameOf: () -> String) {
             if (now - pendAt < 150_000L) answerPending(raw, n)?.let { return it }
             pend = ""
         }
+        feedback(rt)?.let { return it }
         teach(rt, nt)?.let { return it }
         remember(n)?.let { return it }
         recall(n)?.let { return it }
@@ -361,7 +382,11 @@ class Mind(private val ctx: Context, private val nameOf: () -> String) {
         val lp = bl
         if (lp != null && bs >= 0.6) { declines = 0; lastReply = lp.second; return Res(lp.second) }
         val kb = Know.of(ctx).best(n)
-        if (kb != null && kb.second >= 0.7) { declines = 0; return say(kb.first) }
+        if (kb != null && kb.second >= 0.7) {
+            declines = 0
+            lastKb = Know.of(ctx).lastHit; lastKbAt = System.currentTimeMillis()
+            return say(kb.first)
+        }
         Sem.best(ctx, n)?.let { declines = 0; return say(it.first) }
         var best: Item? = null
         var bsc = 0.0

@@ -153,7 +153,7 @@ object GemBridge {
                 val sig = cur.joinToString("\u0001")
                 if (sig != lastSig) { lastSig = sig; lastChange = now }
                 if (!hasStop(root) && cur.isNotEmpty() && now - lastChange > 3000 && now - sentAt > 4000) {
-                    answer = cur.joinToString(" ")
+                    answer = cur.filter { !LearnGuard.isBoilerplate(it) }.joinToString(" ")
                     state = 4
                     latch?.countDown()
                     if (!inMulti) try {

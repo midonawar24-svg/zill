@@ -64,8 +64,9 @@ object Teacher {
         return if (a >= 0 && b > a) s.substring(a, b + 1) else null
     }
 
-    private fun clean(s: String): String =
-        s.replace(Regex("[*#`_>]"), "").replace(Regex("\\s+"), " ").trim().trim('"', '“', '”').take(260)
+    private fun clean(s: String): String = LearnGuard.clean(s)
+
+    private const val ASK = "جاوب بالعامية المصرية في جملة أو اتنين كاملين، من غير ما تسأل سؤال تاني ومن غير ما تقول إنك ذكاء اصطناعي ومن غير روابط أو رموز. السؤال: "
 
     private fun genQuestions(cfg: Triple<String, String, String>, topic: String, n: Int): List<String> {
         val r = call(
@@ -201,12 +202,11 @@ object Teacher {
             log("❓ $q")
             try {
                 val a = clean(GemBridge.ask(ctx,
-                    "رد بالعامية المصرية بجملة أو اتنين قصار من غير رموز أو قوائم، كأنك صاحب بيكلم صاحبه. السؤال: $q"))
+                    ASK + q))
                 if (a.length < 3) throw RuntimeException("الرد فاضي")
-                k.addLearned(q, a, "gemini-app")
-                st.taught++
+                if (k.addLearned(q, a, "gemini-app")) { st.taught++; log("🎓 جيميناي: ${fmt(a)}") }
+                else log("🚫 ما حفظتش: ${k.lastRejected}")
                 fails = 0
-                log("🎓 جيميناي: ${fmt(a)}")
             } catch (e: Exception) {
                 st.failed++; fails++
                 log("⚠ ${e.message}")
@@ -331,8 +331,9 @@ object Teacher {
         fun refill() {
             refills++
             for (g in k.openGaps(10)) enq(g.first, -1, 2, false)
-            if (refills % 2 == 0 && engines.size > 1) fromEngine()
-            if (pool.size < 4) fromGoogle()
+            val wild = prefs.getBoolean("teach_wild", false)   // أسئلة عشوائية من جوجل/التطبيقات: مقفولة إلا لو فتحتها
+            if (wild && refills % 2 == 0 && engines.size > 1) fromEngine()
+            if (wild && pool.size < 4) fromGoogle()
             if (pool.isEmpty()) for (q in seeds.shuffled()) { if (enq(q, -1)) if (pool.size >= 8) break }
         }
 
@@ -351,15 +352,16 @@ object Teacher {
             st.asked++
             log("❓ [${engines[e].name}] ${item.q}")
             val a = callEngine(e,
-                "رد بالعامية المصرية بجملة أو اتنين قصار من غير رموز أو قوائم، كأنك صاحب بيكلم صاحبه. السؤال: ${item.q}")
+                ASK + item.q)
             val ans = if (a == null) "" else clean(a)
             if (ans.length < 3) {
                 item.tries++
                 if (item.tries < 3) pool.addFirst(item)
             } else {
-                k.addLearned(item.q, ans, if (engines[e] === GemBridge.CHATGPT) "chatgpt-app" else "gemini-app")
-                st.taught++
-                log("🎓 ${engines[e].name}: ${fmt(ans)}")
+                if (k.addLearned(item.q, ans, if (engines[e] === GemBridge.CHATGPT) "chatgpt-app" else "gemini-app")) {
+                    st.taught++
+                    log("🎓 ${engines[e].name}: ${fmt(ans)}")
+                } else log("🚫 ما حفظتش (${k.lastRejected}): ${item.q}")
             }
             nap(2000)
         }

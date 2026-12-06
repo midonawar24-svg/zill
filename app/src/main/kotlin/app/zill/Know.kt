@@ -16,6 +16,35 @@ import java.util.Locale
  */
 class Know private constructor(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "zill_know.db", null, 1) {
     class L(val q: String, val a: String, val src: String, val toks: List<String>)
+    @Volatile var lastRejected = ""
+    /** آخر سؤال متخزن رجّعه best() */
+    @Volatile var lastHit = ""
+
+    private fun voteMap(): JSONObject {
+        val c = appCtx ?: return JSONObject()
+        return try { JSONObject(c.getSharedPreferences("zill", Context.MODE_PRIVATE).getString("trust", "{}") ?: "{}") } catch (e: Exception) { JSONObject() }
+    }
+    fun votes(q: String): Int = voteMap().optInt(Ar.norm(q), 0)
+
+    /** تأكيد منك على إجابة: بتزود ثقتها */
+    @Synchronized
+    fun confirm(q: String) {
+        val c = appCtx ?: return
+        val m = voteMap(); val k = Ar.norm(q)
+        m.put(k, m.optInt(k, 0) + 1)
+        c.getSharedPreferences("zill", Context.MODE_PRIVATE).edit().putString("trust", m.toString()).apply()
+    }
+
+    /** قلت إنها غلط: بتتمسح ويتسجل سؤالها كفجوة علشان يتعلمها صح */
+    @Synchronized
+    fun refute(q: String) {
+        try {
+            writableDatabase.delete("learned", "qn=?", arrayOf(Ar.norm(q)))
+            cache = null
+        } catch (e: Exception) {}
+        gap(q, "اتصحح")
+    }
+    private val GUARDED = setOf("gemini-app", "chatgpt-app", "council")
 
     private var cache: List<L>? = null
     private var index: HashMap<String, ArrayList<Int>> = HashMap()
@@ -32,6 +61,8 @@ class Know private constructor(ctx: Context) : SQLiteOpenHelper(ctx.applicationC
                 val k = Know(ctx)
                 appCtx = ctx.applicationContext
                 inst = k
+                val pf = ctx.applicationContext.getSharedPreferences("zill", Context.MODE_PRIVATE)
+                Thread { try { k.cleanupOnce(pf) } catch (e: Exception) {} }.start()
                 return k
             }
         }
@@ -109,9 +140,15 @@ class Know private constructor(ctx: Context) : SQLiteOpenHelper(ctx.applicationC
 
     // ---------- اللي اتعلمه ----------
     @Synchronized
-    fun addLearned(q: String, a: String, src: String) {
+    fun addLearned(q: String, a0: String, src: String): Boolean {
+        var a = a0
+        if (src in GUARDED) {
+            a = LearnGuard.clean(a0)
+            val why = if (a.isEmpty()) "الرد فاضي" else LearnGuard.reject(q, a)
+            if (why != null) { lastRejected = why; return false }
+        }
         val qn = Ar.norm(q)
-        if (qn.isEmpty() || a.isBlank()) return
+        if (qn.isEmpty() || a.isBlank()) return false
         try {
             val db = writableDatabase
             db.delete("learned", "qn=?", arrayOf(qn))
@@ -122,7 +159,30 @@ class Know private constructor(ctx: Context) : SQLiteOpenHelper(ctx.applicationC
             db.execSQL("UPDATE gaps SET resolved=1 WHERE qn=?", arrayOf(qn))
             db.execSQL("DELETE FROM learned WHERE id < (SELECT MAX(id) - 60000 FROM learned)")
             cache = null
+            return true
+        } catch (e: Exception) { return false }
+    }
+
+    /** مرة واحدة: بينضّف اللي اتحفظ قبل الحارس (بيمسح الوحش ويصلّح الباقي) */
+    @Synchronized
+    fun cleanupOnce(prefs: android.content.SharedPreferences): String {
+        if (prefs.getBoolean("learn_guard_v1", false)) return ""
+        var kept = 0; var dropped = 0
+        try {
+            val db = writableDatabase
+            val rows = ArrayList<Triple<Long, String, Pair<String, String>>>()
+            db.rawQuery("SELECT id,q,a,src FROM learned WHERE src IN ('gemini-app','chatgpt-app','council')", null).use {
+                while (it.moveToNext()) rows.add(Triple(it.getLong(0), it.getString(1), Pair(it.getString(2), it.getString(3))))
+            }
+            for ((id, q, qa) in rows) {
+                val a = LearnGuard.clean(qa.first)
+                if (a.isEmpty() || LearnGuard.reject(q, a) != null) { db.delete("learned", "id=?", arrayOf(id.toString())); dropped++ }
+                else { db.execSQL("UPDATE learned SET a=? WHERE id=?", arrayOf(a, id)); kept++ }
+            }
+            cache = null
+            prefs.edit().putBoolean("learn_guard_v1", true).apply()
         } catch (e: Exception) {}
+        return "نضّفت الذاكرة: فضل $kept ومسحت $dropped"
     }
 
     @Synchronized
@@ -161,10 +221,15 @@ class Know private constructor(ctx: Context) : SQLiteOpenHelper(ctx.applicationC
         var bs = 0.0
         for (i in cand) {
             val x = list[i]
+            if (!LearnGuard.sameNumbers(q, x.q)) continue
             val s = score(qt, x.toks)
             if (s > bs) { bs = s; b = x }
         }
-        return if (b != null) Pair(b.a, bs) else null
+        if (b == null) return null
+        lastHit = b.q
+        val v = votes(b.q)
+        if (v > 0) bs = minOf(1.0, bs + 0.05 * minOf(v, 3))
+        return Pair(b.a, bs)
     }
 
     // ---------- الفجوات ----------
