@@ -146,6 +146,9 @@ class Know private constructor(ctx: Context) : SQLiteOpenHelper(ctx.applicationC
         return l
     }
 
+    @Synchronized fun learnedCount(): Int = all().size
+    @Synchronized fun pairs(): List<Pair<String, String>> = all().map { Pair(it.q, it.a) }
+
     /** أقرب إجابة اتعلمها (الإجابة، الدرجة) */
     fun best(q: String): Pair<String, Double>? {
         val qt = toks(q)

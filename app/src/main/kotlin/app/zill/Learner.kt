@@ -131,7 +131,7 @@ object Learner {
         val st = Teacher.Stats()
         val ps = Council.providers(app)
         try {
-            if (ps.isEmpty()) { l("⚠ مفيش مفتاح ذكاء. حط واحد على الأقل"); return }
+            if (ps.isEmpty()) { l("ℹ التعلّم في الخلفية من غير شاشة محتاج مزوّد أونلاين. للتعلّم من غير مفتاح استخدم «وسيط جيميناي ⇄ شات جي بي تي» من تبويب التعلّم"); return }
             if (!Council.hasNet(app)) { l("⚠ النت فاصل. هسيب التعلّم لحد ما يرجع"); return }
             l("▶ بدأ التعلّم في الخلفية بـ ${ps.size} مزوّد: ${ps.joinToString("، ") { it.name }}")
             val queue = ConcurrentLinkedQueue<String>()
@@ -262,7 +262,7 @@ object CmdGen {
         val app = ctx.applicationContext
         try {
             val ps = Council.providers(app)
-            if (ps.isEmpty()) { Learner.say("⚠ مفيش مفتاح ذكاء"); return }
+            if (ps.isEmpty()) { Learner.say("ℹ مفيش مزوّد أونلاين. استخدم «وسيط جيميناي ⇄ شات جي بي تي» من تبويب التعلّم"); return }
             val seen = HashSet<String>(); val f = file(app)
             if (f.exists()) f.readLines().forEach { try { seen.add(JSONObject(it).getString("u")) } catch (e: Exception) {} }
             var added = 0; var pi = 0

@@ -362,6 +362,7 @@ class Mind(private val ctx: Context, private val nameOf: () -> String) {
         if (lp != null && bs >= 0.6) { declines = 0; lastReply = lp.second; return Res(lp.second) }
         val kb = Know.of(ctx).best(n)
         if (kb != null && kb.second >= 0.7) { declines = 0; return say(kb.first) }
+        Sem.best(ctx, n)?.let { declines = 0; return say(it.first) }
         var best: Item? = null
         var bsc = 0.0
         for (item in items) for (p in item.pats) {
@@ -387,6 +388,7 @@ class Mind(private val ctx: Context, private val nameOf: () -> String) {
         if (bl != null && bs >= 0.6) return bl
         val kb = Know.of(ctx).best(n)
         if (kb != null && kb.second >= 0.7) return kb.first
+        Sem.best(ctx, n, false)?.let { return it.first }
         var best: Item? = null
         var bsc = 0.0
         for (item in items) for (p in item.pats) {

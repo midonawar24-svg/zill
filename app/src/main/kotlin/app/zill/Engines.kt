@@ -224,7 +224,7 @@ object Engines {
         val onName: String? = if (on) "أونلاين (${cfg.third})" else null
         val offName: String? = if (off) "أوفلاين (${p.getString("model_name", "نموذج محلي")}، ${LocalLlm.sizeMb(ctx)} ميجا)" else null
         val order = (if (onlineFirst) listOf(onName, offName) else listOf(offName, onName)).filterNotNull()
-        if (order.isEmpty()) return "مفيش ذكاء متفعّل (حط مفتاح API أو نزّل نموذج)"
+        if (order.isEmpty()) return "بيتعلّم من جيميناي وشات جي بي تي (من غير مفتاح)"
         var t = "الشغال: ${order[0]}"
         if (order.size > 1) t += " — احتياطي: ${order[1]}"
         if (Bus.lastEngine.isNotEmpty()) t += "\nآخر رد جه من: ${Bus.lastEngine}"

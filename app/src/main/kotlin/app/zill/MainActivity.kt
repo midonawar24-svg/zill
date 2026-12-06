@@ -309,7 +309,7 @@ class MainActivity : Activity() {
         if (busy) opts.add("⏹ إيقاف اللي شغال في الخلفية" to { LearnService.stop(this); logLine("⏹ بوقف...") })
         else {
             opts.add("♾ وسيط جيميناي ⇄ شات جي بي تي: تعلّم مستمر (من غير مفاتيح)" to { startViaApp() })
-            opts.add("✦ تلقائي بالكامل: يتعلّم ← يولّد أوامر ← يدرّب نفسه ← يركّب النموذج" to needKey {
+            opts.add("(اختياري، بمزوّدين أونلاين) ✦ تلقائي بالكامل: يتعلّم ← يولّد أوامر ← يدرّب نفسه ← يركّب النموذج" to needKey {
                 CloudTrainer.ready(this)?.let { m -> Toast.makeText(this, m, Toast.LENGTH_LONG).show(); trainDialog(); return@needKey }
                 LearnService.start(this, 1500, "auto"); logLine("▶ بدأ الوضع التلقائي في الخلفية (هياخد ساعات). تقدر تقفل الشاشة"); h.post(learnPoll)
             })
@@ -319,16 +319,11 @@ class MainActivity : Activity() {
                 }.show()
             })
             opts.add("ولّد أمثلة أوامر (موجود ${CmdGen.count(this)})" to needKey { LearnService.start(this, 12, "cmd"); logLine("▶ بولّد أمثلة أوامر"); h.post(learnPoll) })
-            opts.add("درّب النموذج الآن (سحابي) وركّبه" to {
+            opts.add("(اختياري، محتاج حساب سحابي) درّب النموذج وركّبه" to {
                 CloudTrainer.ready(this)?.let { m -> Toast.makeText(this, m, Toast.LENGTH_LONG).show(); trainDialog() }
                     ?: run { LearnService.start(this, 0, "train"); logLine("▶ بدأ التدريب السحابي"); h.post(learnPoll) }
             })
-            opts.add("إعداد التدريب السحابي (Hugging Face + Kaggle)" to { trainDialog() })
-            opts.add("عن طريق تطبيق جيميناي المتسطّب (تجريبي، لازم الشاشة تبان)" to { startViaApp() })
-            opts.add("جلسة قديمة بمفتاح API ${if (hasKey) "" else "(مفيش مفتاح)"}" to {
-                if (!hasKey) Toast.makeText(this, "حط المفتاح من ⚙ ثم الذكاء", Toast.LENGTH_LONG).show() else askCount { n -> startLearn(cfg, n) }
-            })
-            opts.add("احصل على مفتاح API مجاني" to { go(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey"))) })
+            opts.add("(اختياري) إعداد حساب التدريب السحابي" to { trainDialog() })
         }
         AlertDialog.Builder(this).setTitle("التعلّم").setItems(opts.map { it.first }.toTypedArray()) { _, i -> opts[i].second() }.show()
     }
