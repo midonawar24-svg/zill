@@ -176,15 +176,20 @@ class Router(private val ctx: Context, private val local: Engine, private val on
     /** ظل ما بيقولش "معرفش" غير بعد ما يسأل كل المزوّدين المتاحين */
     private fun council(text: String): String? {
         val k = Know.of(ctx)
-        val (a, who) = Council.ask(ctx, Council.SYS, text)
+        val web = try { Researcher.gather(ctx, text) } catch (e: Exception) { null }
+        val (a, who) = Researcher.askCouncil(ctx, text, web)
         val clean = a.replace(Regex("[*#`_>]"), "").replace(Regex("\\s+"), " ").trim()
         if (Council.looksUnknown(clean)) return null
         Bus.lastEngine = "مجلس ($who)"
-        if (Council.storable(text)) k.addLearned(text, clean, "council")
+        if (Council.storable(text) && !Researcher.needsFresh(text)) k.addLearned(text, clean, "council")
         return clean
     }
 
     override fun ask(text: String): String {
+        // أسئلة الأخبار والأسعار والحاجات الحديثة: نبحث في النت الأول (النماذج حافظاها قديمة)
+        if (Researcher.needsFresh(text) && Council.providers(ctx).isNotEmpty() && Council.hasNet(ctx)) {
+            try { council(text)?.let { return it } } catch (t: Throwable) { }
+        }
         val m = mode()
         val onlineFirst = m == "online" || (m == "auto" && online.enabled())
         val order = if (onlineFirst) listOf(online, local) else listOf(local, online)

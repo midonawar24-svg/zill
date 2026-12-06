@@ -638,7 +638,8 @@ class MainActivity : Activity() {
             "مدة بقاء الميكروفون شغال (${prefs.getInt("session_sec", 60) / 60} دقيقة)",
             "التعرف على الكلام (أوفلاين / المحرك)",
             "الإرسال التلقائي على واتساب (إمكانية الوصول)",
-            "اسأل جيميناي وشات جي بي تي لما معرفش (${if (Resolver.enabled(this)) "شغّال" else "موقّف"})"
+            "اسأل جيميناي وشات جي بي تي لما معرفش (${if (Resolver.enabled(this)) "شغّال" else "موقّف"})",
+            "البحث في النت وقراءة المواقع قبل الرد (${if (Researcher.enabled(this)) "شغّال" else "موقّف"})"
         )
         AlertDialog.Builder(this).setTitle("الإعدادات").setItems(items) { _, i ->
             when (i) {
@@ -665,6 +666,11 @@ class MainActivity : Activity() {
                     val on = !Resolver.enabled(this)
                     Resolver.setEnabled(this, on)
                     Toast.makeText(this, if (on) "هسأل جيميناي وشات جي بي تي لما معرفش (أسئلتك بتتبعت لتطبيقاتهم)" else "وقفت السؤال التلقائي", Toast.LENGTH_LONG).show()
+                }
+                17 -> {
+                    val on = !Researcher.enabled(this)
+                    Researcher.setEnabled(this, on)
+                    Toast.makeText(this, if (on) "هدوّر في النت وأقرا المواقع قبل ما أرد (نص سؤالك بيتبعت لمحركات البحث)" else "وقفت البحث في النت", Toast.LENGTH_LONG).show()
                 }
             }
         }.show()
