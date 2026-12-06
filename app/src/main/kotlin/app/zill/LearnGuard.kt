@@ -92,6 +92,7 @@ object LearnGuard {
         if (isBoilerplate(a)) return "فيه كلام التطبيق"
         if (Regex("(?i)gemini|chatgpt|openai|جيميناي|جي بي تي").containsMatchIn(a)) return "بيتكلم عن نفسه كذكاء"
         if (a.contains("؟")) return "بيسأل بدل ما يجاوب"
+        if (Regex("^\\s*(قولي|قول لي|احكيلي|اكتبلي|جاوبني)").containsMatchIn(a)) return "بيطلب من المستخدم"
         if (a.contains("قولي") && (a.contains("تقصد") || a.contains("قصدك"))) return "بيسأل بدل ما يجاوب"
         if (refuse.any { a.contains(it) }) return "اعتذار"
         if (a.lowercase().contains("apk") || a.contains("obb")) return "تحميل من برا"

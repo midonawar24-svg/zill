@@ -9,7 +9,7 @@ private object Lore {
     val corpus: List<Triple<String, String, String>> = listOf(
         Triple("greet", "ازيك|عامل ايه|اخبارك|اخبارك ايه|ايه الاخبار|ازيك يا ظل|عامل ايه يا ظل|ايه اخبارك|هاي|هلا|اهلا|اهلين|مرحبا|ازيكم|يا ظل|ظل",
             "الحمد لله تمام يا {n}، وانت اخبارك ايه؟|اهلا يا {n}، كله تمام، انت عامل ايه؟|نورت يا {n}، تمام الحمد لله، قولي انت اخبارك ايه؟"),
-        Triple("", "وانت|وانت عامل ايه|وانت اخبارك ايه|وانت ازيك", "أنا تمام الحمد لله، وسعيد إني بكلمك|كله تمام، ودايماً أحسن لما بتكلمني"),
+        Triple("", "وانت|وانت عامل ايه|وانت اخبارك ايه|وانت ازيك|انا تمام وانت|انا كويس وانت|تمام وانت|الحمد لله وانت|كويس وانت", "أنا تمام الحمد لله، وسعيد إني بكلمك|كله تمام، ودايماً أحسن لما بتكلمني"),
         Triple("", "صباح الخير|صباحو|صباح النور|صباح الفل", "صباح النور يا {n}، يومك سعيد|صباح الفل والياسمين يا {n}، نمت كويس؟|صباح الخير يا {n}، ربنا يجعله يوم حلو عليك"),
         Triple("", "مساء الخير|مساء النور|مساء الفل", "مساء النور يا {n}|مساء الفل يا {n}، يومك عدى ازاي؟"),
         Triple("", "تصبح علي خير|تصبحوا علي خير|انا ماشي انام|رايح انام|هنام|هروح انام", "وانت من أهله يا {n}، أحلام سعيدة|تصبح على خير يا {n}، ارتاح كويس واصحى نشيط|نوم الهنا، ولو احتجتني ناديني"),
@@ -235,7 +235,7 @@ class Mind(private val ctx: Context, private val nameOf: () -> String) {
         for (x in p) if (w(x) >= 1.0) cp++
         var cq = 0
         for (x in q) if (w(x) >= 1.0) cq++
-        var sc = (m / wp) * (0.6 + 0.4 * (m / wq))
+        var sc = (m / wp) * (m / wp) * (0.6 + 0.4 * (m / wq))
         if (cp == 1 && cq > 2) sc *= 0.7
         return sc
     }
@@ -288,6 +288,9 @@ class Mind(private val ctx: Context, private val nameOf: () -> String) {
         }
         return null
     }
+
+    /** ردود متعلّمة بايظة: بتطلب من المستخدم بدل ما تجاوب */
+    private fun bad(a: String) = Regex("^\\s*(قولي|قول لي|احكيلي|اكتبلي|جاوبني)").containsMatchIn(a)
 
     private fun say(s: String): Res {
         val t = fmt(s)
@@ -381,13 +384,6 @@ class Mind(private val ctx: Context, private val nameOf: () -> String) {
         }
         val lp = bl
         if (lp != null && bs >= 0.6) { declines = 0; lastReply = lp.second; return Res(lp.second) }
-        val kb = Know.of(ctx).best(n)
-        if (kb != null && kb.second >= 0.7) {
-            declines = 0
-            lastKb = Know.of(ctx).lastHit; lastKbAt = System.currentTimeMillis()
-            return say(kb.first)
-        }
-        Sem.best(ctx, n)?.let { declines = 0; return say(it.first) }
         var best: Item? = null
         var bsc = 0.0
         for (item in items) for (p in item.pats) {
@@ -395,6 +391,15 @@ class Mind(private val ctx: Context, private val nameOf: () -> String) {
             if (s > bsc) { bsc = s; best = item }
         }
         val bi = best
+        // كلام عادي مطابق تماماً: قاموس ظل الجاهز أولى من اللي اتعلّمه من المعلم
+        if (bi != null && bsc >= 0.8) return reply(bi)
+        val kb = Know.of(ctx).best(n)
+        if (kb != null && kb.second >= 0.7 && !bad(kb.first)) {
+            declines = 0
+            lastKb = Know.of(ctx).lastHit; lastKbAt = System.currentTimeMillis()
+            return say(kb.first)
+        }
+        Sem.best(ctx, n)?.takeIf { !bad(it.first) }?.let { declines = 0; return say(it.first) }
         if (bi != null && bsc >= 0.66) return reply(bi)
         return null
     }
@@ -544,7 +549,7 @@ class Mind(private val ctx: Context, private val nameOf: () -> String) {
             for ((c, cap) in Lore.capitals) if (t.any { same(it, c) }) return say("عاصمة $c هي $cap")
             return say("مش حافظ عاصمة البلد دي لسه. تقدر تعلمهالي: قول لما اسأل عن عاصمة كذا رد كذا")
         }
-        if (has("كرر", "قول تاني", "اعد كلامك", "ما سمعتش", "مسمعتش") && lastReply.isNotEmpty()) return Res(lastReply)
+        if (has("كرر", "قول تاني", "اعد كلامك", "ما سمعتش", "مسمعتش", "بتقول ايه", "قلت ايه") && lastReply.isNotEmpty()) return Res(lastReply)
         return null
     }
 
@@ -634,5 +639,37 @@ class Mind(private val ctx: Context, private val nameOf: () -> String) {
             if (common >= 2) return say("قلتلي إن ${e.substringAfter("|")}")
         }
         return null
+    }
+}
+
+/** قاموس ظل الجاهز كأمثلة تدريب (بيخلّي التدريب يشتغل حتى لو لسه ما اتعلّمش كتير) */
+object MindExport {
+    fun pairs(): List<Pair<String, String>> {
+        val out = ArrayList<Pair<String, String>>()
+        for ((_, pats, reps) in Lore.corpus) {
+            val rl = reps.split("|")
+            pats.split("|").forEachIndexed { i, p ->
+                out.add(Pair(p, rl[i % rl.size]))
+                if (rl.size > 1) out.add(Pair(p, rl[(i + 1) % rl.size]))
+            }
+        }
+        return out
+    }
+
+    fun count(): Int = pairs().size
+
+    fun write(system: String, out: java.io.Writer): Int {
+        var n = 0
+        for ((q, a) in pairs()) {
+            val uq = q.replace("{n}", "صاحبي").trim()
+            val ua = a.replace("يا {n}", "يا صاحبي").replace("{n}", "صاحبي").trim()
+            if (uq.length < 2 || ua.length < 2) continue
+            val m = org.json.JSONArray()
+                .put(org.json.JSONObject().put("role", "system").put("content", system))
+                .put(org.json.JSONObject().put("role", "user").put("content", uq))
+                .put(org.json.JSONObject().put("role", "assistant").put("content", ua))
+            out.write(org.json.JSONObject().put("messages", m).toString()); out.write("\n"); n++
+        }
+        return n
     }
 }

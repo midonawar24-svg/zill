@@ -80,7 +80,18 @@ object CloudTrainer {
             say("☁ 1/6 بجهّز بيانات التدريب")
             val sw = StringWriter()
             val sys = localSys("صاحبي")
-            val n = Know.of(app).exportJsonl(sys, sw, prefs.getBoolean("train_convo", false)) + CmdGen.export(app, sys, sw)
+            val box = IntArray(1)
+            var exErr: Throwable? = null
+            val exT = Thread {
+                try {
+                    box[0] = Know.of(app).exportJsonl(sys, sw, prefs.getBoolean("train_convo", false)) +
+                        CmdGen.export(app, sys, sw) + MindExport.write(sys, sw)
+                } catch (t: Throwable) { exErr = t }
+            }
+            exT.start(); exT.join(40_000)
+            if (exT.isAlive) { say("⚠ تصدير البيانات علّق أكتر من 40 ثانية. اقفل التطبيق تماماً وافتحه وجرب تاني"); return }
+            exErr?.let { say("⚠ تصدير البيانات فشل: ${it.javaClass.simpleName} ${it.message}"); return }
+            val n = box[0]
             if (n < MIN_EXAMPLES) { say("⚠ عندي $n مثال بس. محتاج $MIN_EXAMPLES على الأقل (شغّل التعلّم في الخلفية وولّد أمثلة أوامر الأول)"); return }
             val data = sw.toString().toByteArray(Charsets.UTF_8)
             if (data.size > 25_000_000) { say("⚠ البيانات كبيرة (${data.size / 1_000_000} ميجا)، قلّل العدد"); return }
@@ -156,7 +167,7 @@ object CloudTrainer {
             dst.delete(); tmp.renameTo(dst)
             prefs.edit().putString("trained_run", run).apply()
             say("✅ النموذج المتدرّب اتركّب (${dst.length() / 1_000_000} ميجا). هيتجرّب أول رد أوفلاين")
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             say("⚠ التدريب السحابي وقع: ${e.javaClass.simpleName} ${e.message}")
         } finally { running = false }
     }

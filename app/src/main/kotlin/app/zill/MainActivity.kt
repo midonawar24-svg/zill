@@ -272,23 +272,27 @@ class MainActivity : Activity() {
             if (tk != null) (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
                 .hideSoftInputFromWindow(tk, 0)
         }
-        if (p == 2) refreshLearn()
+        if (p == 2) { refreshLearn(); startPoll() }
     }
 
     // ===== التعلّم من المعلم + التقرير =====
     private var lastLearnLog = ""
+    private var pollUntil = 0L
+    private val mindN by lazy { MindExport.count() }
+    private fun startPoll() { pollUntil = System.currentTimeMillis() + 25_000L; h.removeCallbacks(learnPoll); h.post(learnPoll) }
     private val learnPoll: Runnable = object : Runnable {
         override fun run() {
             val t = Learner.lines()
             if (t != lastLearnLog) { lastLearnLog = t; learnLog.text = t; learnScroll.post { learnScroll.fullScroll(View.FOCUS_DOWN) } }
             if (::learnStats.isInitialized) refreshLearn()
-            if (Learner.running || CmdGen.running || CloudTrainer.running) h.postDelayed(this, 2000L)
+            if (Learner.running || CmdGen.running || CloudTrainer.running || System.currentTimeMillis() < pollUntil) h.postDelayed(this, 1500L)
         }
     }
 
     private fun refreshLearn() {
         val cfg = Engines.cfgOf(prefs)
         learnStats.text = Know.of(this).stats() + "\n" +
+            "أمثلة التدريب الجاهزة: ${Know.of(this).learnedCount() + CmdGen.count(this) + mindN} (الحد الأدنى ${CloudTrainer.MIN_EXAMPLES})\n" +
             (if (cfg.second.isNotBlank()) "المعلم: ${cfg.third}" else if (GemBridge.installed(this) || GemBridge.installed(this, GemBridge.CHATGPT)) "المعلم: جيميناي وشات جي بي تي (من غير مفتاح)" else "⚠ لا جيميناي ولا شات جي بي تي متسطّبين")
     }
 
@@ -311,17 +315,17 @@ class MainActivity : Activity() {
             opts.add("♾ وسيط جيميناي ⇄ شات جي بي تي: تعلّم مستمر (من غير مفاتيح)" to { startViaApp() })
             opts.add("(اختياري، بمزوّدين أونلاين) ✦ تلقائي بالكامل: يتعلّم ← يولّد أوامر ← يدرّب نفسه ← يركّب النموذج" to needKey {
                 CloudTrainer.ready(this)?.let { m -> Toast.makeText(this, m, Toast.LENGTH_LONG).show(); trainDialog(); return@needKey }
-                LearnService.start(this, 1500, "auto"); logLine("▶ بدأ الوضع التلقائي في الخلفية (هياخد ساعات). تقدر تقفل الشاشة"); h.post(learnPoll)
+                LearnService.start(this, 1500, "auto"); logLine("▶ بدأ الوضع التلقائي في الخلفية (هياخد ساعات). تقدر تقفل الشاشة"); startPoll()
             })
             opts.add("تعلّم في الخلفية بالمجلس ($np مزوّد)" to needKey {
                 AlertDialog.Builder(this).setTitle("كام إجابة يتعلّمها؟").setItems(arrayOf("200", "1000", "3000", "10000")) { _, j ->
-                    LearnService.start(this, intArrayOf(200, 1000, 3000, 10000)[j]); logLine("▶ بدأ التعلّم في الخلفية"); h.post(learnPoll)
+                    LearnService.start(this, intArrayOf(200, 1000, 3000, 10000)[j]); logLine("▶ بدأ التعلّم في الخلفية"); startPoll()
                 }.show()
             })
-            opts.add("ولّد أمثلة أوامر (موجود ${CmdGen.count(this)})" to needKey { LearnService.start(this, 12, "cmd"); logLine("▶ بولّد أمثلة أوامر"); h.post(learnPoll) })
+            opts.add("ولّد أمثلة أوامر (موجود ${CmdGen.count(this)})" to needKey { LearnService.start(this, 12, "cmd"); logLine("▶ بولّد أمثلة أوامر"); startPoll() })
             opts.add("(اختياري، محتاج حساب سحابي) درّب النموذج وركّبه" to {
                 CloudTrainer.ready(this)?.let { m -> Toast.makeText(this, m, Toast.LENGTH_LONG).show(); trainDialog() }
-                    ?: run { LearnService.start(this, 0, "train"); logLine("▶ بدأ التدريب السحابي"); h.post(learnPoll) }
+                    ?: run { LearnService.start(this, 0, "train"); logLine("▶ بدأ التدريب السحابي"); startPoll() }
             })
             opts.add("(اختياري) إعداد حساب التدريب السحابي" to { trainDialog() })
         }
